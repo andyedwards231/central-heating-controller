@@ -1,208 +1,194 @@
+"""Scoring the learned house against the real one."""
+
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from custom_components.central_heating_controller.forecast_accuracy import (
-    ForecastAccuracyTracker,
-)
-from custom_components.central_heating_controller.forecasting import ForecastPoint
+from custom_components.central_heating_controller.forecast_accuracy import ForecastAccuracyTracker
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-def points(at: datetime, *, offset: float = 0.0) -> tuple[ForecastPoint, ...]:
-    return tuple(
-        ForecastPoint(at + timedelta(hours=hours), 20.0 + offset, 5.0, 20.0, False)
-        for hours in (1, 6, 24)
-    )
+class SteadyHouse:
+    """A learned house that drifts by a fixed amount an hour, faster when heated."""
+
+    identified = True
+    sample_count = 100
+    current_response = 0.0
+
+    def __init__(self, drift=0.0, heat=0.0):
+        self.drift, self.heat = drift, heat
+        self.targets = []
+
+    def advance(self, temperature, response, target, outdoor, minutes):
+        self.targets.append(target)
+        heating = target is not None and temperature < target
+        return temperature + (self.heat if heating else self.drift) * minutes / 60, response
 
 
-def test_scores_observations_near_each_issued_horizon_without_using_future_readings() -> None:
-    tracker = ForecastAccuracyTracker()
-    assert tracker.issue(NOW, points(NOW))
-    assert tracker.metrics()["1h"] == {"mae_c": None, "bias_c": None, "rmse_c": None, "count": 0}
-
-    tracker.observe(NOW + timedelta(hours=1), 21.0)
-    tracker.observe(NOW + timedelta(hours=6, minutes=4), 19.0)
-    tracker.observe(NOW + timedelta(hours=24, minutes=5), 20.5)
-
-    metrics = tracker.metrics()
-    assert metrics["1h"] == {"mae_c": 1.0, "bias_c": 1.0, "rmse_c": 1.0, "count": 1}
-    assert metrics["6h"] == {"mae_c": 1.0, "bias_c": -1.0, "rmse_c": 1.0, "count": 1}
-    assert metrics["24h"] == {"mae_c": 0.5, "bias_c": 0.5, "rmse_c": 0.5, "count": 1}
-    assert tracker.pending_count == 0
+def run(tracker, model, *, hours, indoor=20.0, target=18.0, start=NOW, step=5):
+    """Feed a room to the tracker every few minutes."""
+    for minute in range(0, int(hours * 60) + 1, step):
+        at = start + timedelta(minutes=minute)
+        elapsed = minute / 60
+        tracker.observe(at, indoor(elapsed) if callable(indoor) else indoor, 5.0,
+                        target(elapsed) if callable(target) else target, model)
 
 
-def test_issues_only_one_cohort_per_hour() -> None:
-    tracker = ForecastAccuracyTracker()
-    assert tracker.issue(NOW, points(NOW))
-    assert not tracker.issue(NOW + timedelta(minutes=1), points(NOW + timedelta(minutes=1)))
-    assert tracker.issue(NOW + timedelta(hours=1), points(NOW + timedelta(hours=1)))
-    assert tracker.pending_count == 6
-
-
-def test_observation_outside_five_minute_match_window_discards_forecast() -> None:
-    tracker = ForecastAccuracyTracker()
-    tracker.issue(NOW, points(NOW))
-    tracker.observe(NOW + timedelta(hours=1, minutes=6), 20.0)
+def test_each_horizon_is_scored_when_it_is_due_and_not_before() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse(drift=-0.1)
+    run(tracker, model, hours=55 / 60, target=10.0)
     assert tracker.metrics()["1h"]["count"] == 0
-    assert tracker.pending_count == 2
+    run(tracker, model, hours=23, start=NOW + timedelta(hours=1), target=10.0)
+    metrics = tracker.metrics()
+    assert metrics["1h"]["count"] == 24
+    assert metrics["6h"]["count"] == 19
+    assert metrics["24h"]["count"] == 1
+    # The room stayed put while the model expected it to cool.
+    assert metrics["1h"]["mae_c"] == pytest.approx(0.1)
+    assert metrics["6h"]["bias_c"] == pytest.approx(0.6)
+    assert metrics["24h"]["rmse_c"] == pytest.approx(2.4)
+
+
+def test_going_out_or_boosting_is_not_counted_as_a_wrong_forecast() -> None:
+    """The simulation follows the setting that was really in force."""
+    def target(hour):
+        return 14.0 if 2 <= hour < 5 else 22.0 if hour >= 5 else 19.0
+
+    def room(hour):
+        return 20.0 if hour <= 5 else 20.0 + (hour - 5)
+
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse(heat=1.0)
+    run(tracker, model, hours=7, indoor=room, target=target)
+    assert tracker.metrics()["1h"]["count"] == 7
+    assert tracker.metrics()["1h"]["mae_c"] == pytest.approx(0, abs=0.09)
+    assert {14.0, 19.0, 22.0} <= set(model.targets)
+
+
+def test_a_new_simulation_starts_each_hour_from_the_real_room() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse(drift=-1.0)
+    run(tracker, model, hours=3, target=10.0)
+    assert tracker.pending_count == 4
+    assert tracker.simulated_since(NOW) == pytest.approx(17.0)
+    assert tracker.simulated_since(NOW + timedelta(hours=2)) == pytest.approx(19.0)
+    assert tracker.simulated_since(NOW + timedelta(hours=12)) is None
+
+
+@pytest.mark.parametrize(("name", "value"), [("identified", False), ("sample_count", 5)])
+def test_nothing_is_scored_before_the_house_is_understood(name, value) -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse()
+    setattr(model, name, value)
+    run(tracker, model, hours=3)
+    assert tracker.pending_count == 0
+    assert tracker.sample_count == 0
 
 
 @pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), True])
-def test_unavailable_or_nonfinite_actual_is_never_scored(bad: object) -> None:
-    tracker = ForecastAccuracyTracker()
-    tracker.issue(NOW, points(NOW))
-    tracker.observe(NOW + timedelta(hours=1), bad)
-    assert tracker.metrics()["1h"]["count"] == 0
-    assert tracker.pending_count == 3
+def test_a_missing_reading_is_never_scored(bad) -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse()
+    run(tracker, model, hours=55 / 60)
+    assert not tracker.observe(NOW + timedelta(hours=1), bad, 5.0, 18.0, model)
+    assert not tracker.observe(NOW + timedelta(hours=1), 20.0, bad, 18.0, model)
+    assert tracker.sample_count == 0
+    # The next good reading catches up.
+    assert tracker.observe(NOW + timedelta(hours=1, minutes=2), 20.0, 5.0, 18.0, model)
+    assert tracker.metrics()["1h"]["count"] == 1
 
 
-def test_nonfinite_predictions_are_skipped_and_pending_state_is_bounded() -> None:
-    tracker = ForecastAccuracyTracker()
-    bad_points = (
-        ForecastPoint(NOW + timedelta(hours=1), float("nan"), 5.0, 20.0, False),
-    )
-    assert not tracker.issue(NOW, bad_points)
-
-    for hour in range(40):
-        at = NOW + timedelta(hours=hour)
-        tracker.issue(at, points(at))
-    assert tracker.pending_count <= 100
+def test_a_long_gap_abandons_what_was_running_instead_of_guessing() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse()
+    run(tracker, model, hours=0.5)
+    assert tracker.observe(NOW + timedelta(hours=2), 25.0, 5.0, 18.0, model)
+    assert tracker.sample_count == 0
+    assert tracker.pending_count == 1
 
 
-def test_keeps_only_latest_168_errors_per_horizon() -> None:
-    tracker = ForecastAccuracyTracker()
-    for hour in range(170):
-        issued = NOW + timedelta(hours=hour)
-        tracker.issue(issued, points(issued, offset=float(hour)))
-        tracker.observe(issued + timedelta(hours=1), 20.0)
+def test_an_older_reading_is_ignored() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse()
+    run(tracker, model, hours=2)
+    before = tracker.to_dict()
+    assert not tracker.observe(NOW + timedelta(hours=1), 30.0, 5.0, 18.0, model)
+    assert not tracker.observe(datetime(2026, 1, 2), 30.0, 5.0, 18.0, model)
+    assert tracker.to_dict() == before
+
+
+def test_what_is_kept_is_bounded() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse()
+    run(tracker, model, hours=24 * 9, step=15)
+    assert tracker.pending_count == 24
     assert tracker.metrics()["1h"]["count"] == 168
-    assert tracker.metrics()["1h"]["mae_c"] == pytest.approx((2 + 169) / 2)
 
 
-def test_out_of_order_observation_does_not_score_or_rewind_tracker() -> None:
-    tracker = ForecastAccuracyTracker()
-    tracker.issue(NOW, points(NOW))
-    tracker.observe(NOW + timedelta(hours=2), 21.0)
-    tracker.observe(NOW + timedelta(hours=1), 25.0)
-    assert tracker.metrics()["1h"]["count"] == 0
-    assert tracker.pending_count == 2
+def test_saving_and_loading_carries_on_exactly_where_it_was() -> None:
+    tracker, model = ForecastAccuracyTracker(), SteadyHouse(drift=-0.2)
+    run(tracker, model, hours=6.5)
+    now = NOW + timedelta(hours=6.5)
+    restored = ForecastAccuracyTracker.from_dict(json.loads(json.dumps(tracker.to_dict())), now=now)
+    assert restored.to_dict() == tracker.to_dict()
+    for each in (tracker, restored):
+        run(each, model, hours=2, start=now + timedelta(minutes=5))
+    assert restored.metrics()["6h"]["count"] == tracker.metrics()["6h"]["count"] == 3
+    assert restored.metrics()["6h"]["mae_c"] == pytest.approx(tracker.metrics()["6h"]["mae_c"], abs=1e-3)
 
 
-def test_regular_observations_wait_for_due_time_instead_of_scoring_five_minutes_early():
-    tracker = ForecastAccuracyTracker()
-    tracker.issue(NOW, points(NOW))
-    tracker.observe(NOW + timedelta(minutes=55), 25.0)
-    assert tracker.metrics()["1h"]["count"] == 0
-    tracker.observe(NOW + timedelta(hours=1), 20.0)
-    assert tracker.metrics()["1h"] == {"mae_c": 0.0, "bias_c": 0.0, "rmse_c": 0.0, "count": 1}
+def test_scores_from_the_old_method_are_not_carried_over() -> None:
+    restored = ForecastAccuracyTracker.from_dict({
+        "version": 1, "pending": [],
+        "scores": {"1h": [{"observed_at": NOW.isoformat(), "error_c": 2.0}]},
+    }, now=NOW)
+    assert restored.sample_count == 0
 
 
-def test_persistence_round_trip_keeps_pending_forecasts_and_signed_errors() -> None:
-    tracker = ForecastAccuracyTracker()
-    tracker.issue(NOW, points(NOW))
-    tracker.observe(NOW + timedelta(hours=1), 21.0)
-
-    restored = ForecastAccuracyTracker.from_dict(tracker.to_dict(), now=NOW + timedelta(hours=1))
-    assert restored.pending_count == 2
-    assert restored.metrics()["1h"] == {"mae_c": 1.0, "bias_c": 1.0, "rmse_c": 1.0, "count": 1}
-    assert restored.observe(NOW + timedelta(hours=1), 19.0) is False
-    assert restored.metrics()["1h"]["bias_c"] == 1.0
-
-
-def test_restore_discards_expired_and_future_records_and_bounds_bad_input() -> None:
-    snapshot = {
-        "version": 1,
-        "pending": [
-            {"horizon": "1h", "target_at": (NOW - timedelta(minutes=6)).isoformat(), "predicted_c": 20},
-            {"horizon": "6h", "target_at": (NOW + timedelta(days=2)).isoformat(), "predicted_c": 20},
-            {"horizon": "bogus", "target_at": NOW.isoformat(), "predicted_c": 20},
-            {"horizon": "24h", "target_at": (NOW + timedelta(hours=24)).isoformat(), "predicted_c": float("nan")},
+def test_damaged_or_future_records_are_dropped() -> None:
+    later = (NOW + timedelta(hours=1)).isoformat()
+    restored = ForecastAccuracyTracker.from_dict({
+        "version": 2, "at": later, "last_start_hour": int(NOW.timestamp() // 3600) + 5,
+        "simulations": [
+            [later, 20.0, 0.1], [NOW.isoformat(), 1e308, 0.1], [NOW.isoformat(), 20.0, 5],
+            [NOW.isoformat(), float("nan"), 0], ["yesterday", 20.0, 0.1], [NOW.isoformat()], "x",
+            [NOW.isoformat(), 20.0, 0.1],
         ],
-        "scores": {"1h": [{"observed_at": (NOW + timedelta(seconds=1)).isoformat(), "error_c": 2},
-                           {"observed_at": NOW.isoformat(), "error_c": float("inf")}]},
-        "last_issue_hour": int((NOW + timedelta(days=1)).timestamp() // 3600),
-    }
-    restored = ForecastAccuracyTracker.from_dict(snapshot, now=NOW)
-    assert restored.pending_count == 0
-    assert restored.metrics()["1h"]["count"] == 0
-    assert restored.issue(NOW, points(NOW))
+        "scores": {"1h": [[later, 1.0], [NOW.isoformat(), float("inf")], [NOW.isoformat(), 1e308],
+                          [NOW.isoformat(), True], [NOW.isoformat(), 0.5]],
+                   "6h": "nonsense", "bogus": [[NOW.isoformat(), 1.0]]},
+    }, now=NOW)
+    assert restored.pending_count == 1
+    assert restored.sample_count == 1
+    assert restored.observe(NOW, 20.0, 5.0, 18.0, SteadyHouse())
+    for nonsense in (None, [], "x", {"version": 2, "scores": [], "simulations": {}}):
+        assert ForecastAccuracyTracker.from_dict(nonsense, now=NOW).sample_count == 0
 
 
-@pytest.mark.parametrize("bad_horizon", [["1h"], {"name": "1h"}])
-def test_restore_ignores_unhashable_horizon_values(bad_horizon: object) -> None:
-    restored = ForecastAccuracyTracker.from_dict({
-        "version": 1,
-        "pending": [{"horizon": bad_horizon, "target_at": NOW.isoformat(), "predicted_c": 20}],
-    })
-    assert restored.pending_count == 0
-
-
-def test_restore_rejects_implausible_prediction_and_overflowing_error() -> None:
-    restored = ForecastAccuracyTracker.from_dict({
-        "version": 1,
-        "pending": [{"horizon": "1h", "target_at": NOW.isoformat(), "predicted_c": 1e308}],
-        "scores": {"1h": [{"observed_at": NOW.isoformat(), "error_c": 1e308}]},
-    })
-    assert restored.pending_count == 0
-    assert restored.metrics()["1h"] == {"mae_c": None, "bias_c": None, "rmse_c": None, "count": 0}
-
-
-def test_issue_uses_selected_forecast_point_timestamp_as_scoring_target() -> None:
-    tracker = ForecastAccuracyTracker()
-    target = NOW + timedelta(hours=1, minutes=4)
-    assert tracker.issue(NOW, (ForecastPoint(target, 20.0, 5.0, 20.0, False),))
-    assert tracker.observe(NOW + timedelta(hours=1), 21.0) is False
-    assert tracker.metrics()["1h"]["count"] == 0
-    assert tracker.observe(target, 21.0) is True
-    assert tracker.metrics()["1h"]["mae_c"] == 1.0
-
-
-def test_bias_and_rmse_preserve_direction_across_multiple_errors() -> None:
-    tracker = ForecastAccuracyTracker()
-    for index, actual in enumerate((21.0, 19.0)):
-        issued = NOW + timedelta(hours=index)
-        tracker.issue(issued, points(issued))
-        tracker.observe(issued + timedelta(hours=1), actual)
-    assert tracker.metrics()["1h"] == {
-        "mae_c": 1.0, "bias_c": 0.0, "rmse_c": 1.0, "count": 2,
-    }
-
-
-def test_readiness_metrics_use_only_last_seven_days_and_do_not_mutate_scores() -> None:
+def test_readiness_looks_at_the_last_week_only_and_changes_nothing() -> None:
     tracker = ForecastAccuracyTracker()
     for horizon in ("1h", "6h", "24h"):
         tracker._scores[horizon].extend([
-            (NOW - timedelta(days=8), 90.0),
-            (NOW - timedelta(days=2), 1.0),
-            (NOW - timedelta(hours=1), -2.0),
-            (NOW + timedelta(minutes=1), 50.0),
+            (NOW - timedelta(days=8), 90.0), (NOW - timedelta(days=2), 1.0),
+            (NOW - timedelta(hours=1), -2.0), (NOW + timedelta(minutes=1), 50.0),
         ])
-
     before = tracker.to_dict()
-    metrics = tracker.readiness_metrics(NOW)
-
-    assert metrics["1h"] == {
-        "mae_c": 1.5,
-        "bias_c": -0.5,
-        "rmse_c": pytest.approx((2.5) ** 0.5),
-        "count": 2,
-        "distinct_dates": 2,
-        "span_hours": pytest.approx(47.0),
+    assert tracker.readiness_metrics(NOW)["1h"] == {
+        "mae_c": 1.5, "bias_c": -0.5, "rmse_c": pytest.approx(2.5 ** 0.5), "count": 2,
+        "distinct_dates": 2, "span_hours": pytest.approx(47.0),
         "latest_at": (NOW - timedelta(hours=1)).isoformat(),
     }
     assert tracker.to_dict() == before
     assert tracker.metrics()["1h"]["count"] == 4
 
 
-def test_readiness_metrics_with_invalid_now_fail_closed_to_empty_windows() -> None:
+def test_a_coarse_thermostat_is_not_blamed_for_its_own_rounding() -> None:
+    tracker = ForecastAccuracyTracker()
+    tracker._scores["1h"].extend([(NOW, 0.2), (NOW, -0.25), (NOW, 0.75)])
+    metrics = tracker.readiness_metrics(NOW, tolerance_c=0.25)["1h"]
+    assert metrics["mae_c"] == pytest.approx(0.5 / 3)
+    assert metrics["bias_c"] == pytest.approx(0.5 / 3)
+
+
+def test_readiness_with_a_bad_clock_has_no_evidence() -> None:
     tracker = ForecastAccuracyTracker()
     tracker._scores["1h"].append((NOW, 1.0))
-
-    metrics = tracker.readiness_metrics(datetime(2026, 1, 1))
-
-    assert metrics["1h"] == {
+    assert tracker.readiness_metrics(datetime(2026, 1, 1))["1h"] == {
         "mae_c": None, "bias_c": None, "rmse_c": None, "count": 0,
         "distinct_dates": 0, "span_hours": 0.0, "latest_at": None,
     }

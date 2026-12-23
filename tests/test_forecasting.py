@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from math import sin
+from math import exp, sin
 
 import pytest
 
@@ -390,3 +390,49 @@ def test_extended_cost_horizon_keeps_default_chart_at_24_hours():
     assert extended.points[-1].at == NOW + timedelta(hours=49)
     with pytest.raises(ValueError):
         model.forecast(NOW, 20, lambda _: 8, lambda _: 16, hours=50)
+
+
+def _house_with(step, minutes=5 * 24 * 60, report_every=1):
+    """Train on a house whose thermostat shows whole steps, such as half degrees."""
+    model = ThermalForecaster()
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    room, response = 18.0, 0.0
+    for minute in range(minutes):
+        outside = 6 + 3 * sin(minute / 230)
+        target = 20.0 if minute // 240 % 2 else 17.0
+        demand = min(1.0, max(0.0, 0.9 * (target - room)))
+        response += (demand - response) * (1 - exp(-1 / 20))
+        room += (2.6 * response - 0.07 * (room - outside)) / 60
+        if minute % report_every == 0:
+            model.observe(start + timedelta(minutes=minute), round(room / step) * step, outside, demand,
+                          target_temperature=target)
+    return model
+
+
+@pytest.mark.parametrize("step", [0.1, 0.5])
+def test_learns_from_thermostats_that_show_coarse_steps(step) -> None:
+    model = _house_with(step)
+    assert model.resolution == pytest.approx(step, abs=0.01)
+    assert model.ready
+    assert model.identified and model.modulating
+    assert model.heat_gain_c_per_hour == pytest.approx(2.6, rel=0.35)
+    assert model.heat_loss_per_hour == pytest.approx(0.07, rel=0.35)
+
+
+def test_simulated_house_follows_the_setting_it_is_given() -> None:
+    model = _house_with(0.1)
+    warm, response = 18.0, 0.0
+    for _ in range(12):
+        warm, response = model.advance(warm, response, 20.0, 6.0, 10)
+    assert 0 < response <= 1
+    assert warm > 18.8
+    cool, _ = model.advance(warm, response, None, 6.0, 240)
+    assert 6 < cool < warm
+
+
+def test_fitting_less_often_ends_up_in_the_same_place() -> None:
+    often = _house_with(0.1, minutes=2 * 24 * 60)
+    seldom = ThermalForecaster.from_dict(often.to_dict())
+    seldom.refit()
+    assert seldom.heat_gain_c_per_hour == pytest.approx(often.heat_gain_c_per_hour, rel=0.02)
+    assert seldom.heat_loss_per_hour == pytest.approx(often.heat_loss_per_hour, rel=0.02)

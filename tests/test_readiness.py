@@ -144,8 +144,39 @@ def test_accuracy_sample_coverage_must_be_structurally_plausible(field: str, bad
         ({"model_score": 0.7, "learned_samples": 50, "heating_response_learned": True, "demand_model_learned": True, "forecast": [{"temperature": 20}]}, {"feasible": True, "provisional": False, "forecast": []}),
     ],
 )
-def test_forecast_and_feasible_plan_each_need_nonempty_forecast_lists(forecast: dict, plan: dict) -> None:
+def test_forecast_and_plan_each_need_nonempty_forecast_lists(forecast: dict, plan: dict) -> None:
     result = evaluate(forecast=forecast, plan=plan)
 
     assert check(result, "forecast_available")["passed"] is bool(forecast["forecast"])
-    assert check(result, "plan_feasible")["passed"] is bool(plan["forecast"])
+    assert check(result, "plan")["passed"] is bool(plan["forecast"])
+
+
+def test_a_house_too_cold_to_be_warm_on_time_can_still_be_ready() -> None:
+    """Falling short is the heating's limit, not something left to learn."""
+    result = evaluate(plan={"feasible": False, "provisional": False, "forecast": [{"start": "08:00"}]})
+    assert result["ready"] is True
+    provisional = evaluate(plan={"feasible": True, "provisional": True, "forecast": [{"start": "08:00"}]})
+    assert check(provisional, "plan")["passed"] is False
+
+
+def test_once_proven_a_rough_day_or_a_restart_does_not_start_again() -> None:
+    accuracy = good_accuracy()
+    accuracy["1h"].update(mae_c=0.4, bias_c=0.25)
+    accuracy["6h"]["latest_at"] = (NOW - timedelta(hours=30)).isoformat()
+    assert evaluate(accuracy=accuracy)["ready"] is False
+    assert evaluate(accuracy=accuracy, proven=True)["ready"] is True
+    accuracy["1h"]["mae_c"] = 0.46
+    assert evaluate(accuracy=accuracy, proven=True)["ready"] is False
+
+
+def test_accuracy_progress_is_reported_as_numbers_for_the_screen() -> None:
+    accuracy = good_accuracy()
+    accuracy["6h"].update(count=5)
+    accuracy["24h"].update(count=5, mae_c=1.4)
+    result = evaluate(accuracy=accuracy)
+    assert {key: check(result, "accuracy_1h")[key] for key in ("count", "needed", "error_c", "accurate")} == {
+        "count": 24, "needed": 24, "error_c": 0.2, "accurate": True}
+    assert check(result, "accuracy_6h")["accurate"] is True  # On course, only short of readings.
+    assert check(result, "accuracy_24h")["accurate"] is False
+    empty = check(evaluate(accuracy={}), "accuracy_1h")
+    assert (empty["count"], empty["error_c"], empty["accurate"]) == (None, None, False)

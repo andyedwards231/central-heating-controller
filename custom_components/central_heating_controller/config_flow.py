@@ -43,13 +43,10 @@ from .const import (
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
     CONF_RESET_LEARNING,
-    CONF_SCHEDULE,
-    CONF_SMART_SCHEDULE_ENABLED,
     CONF_SMART_COMFORT_SCHEDULE,
     CONF_SMART_NIGHT_START,
     CONF_SMART_NIGHT_END,
     CONF_SMART_NIGHT_TEMPERATURE,
-    CONF_SMART_DAYTIME_DROP,
     CONF_WEATHER,
     CONF_OUTDOOR_TEMP,
     CONF_HEATING_ACTIVITY,
@@ -62,17 +59,15 @@ from .const import (
     DEFAULT_LOW_C,
     DEFAULT_LOW_F,
     DEFAULT_MAX_WARMUP_MINUTES,
-    DEFAULT_SMART_SCHEDULE_ENABLED,
     DEFAULT_SMART_COMFORT_SCHEDULE,
     DEFAULT_SMART_NIGHT_START,
     DEFAULT_SMART_NIGHT_END,
     DEFAULT_SMART_NIGHT_TEMPERATURE_C,
     DEFAULT_SMART_NIGHT_TEMPERATURE_F,
-    DEFAULT_SMART_DAYTIME_DROP_C,
-    DEFAULT_SMART_DAYTIME_DROP_F,
     DOMAIN,
     NAME,
     OPT_RESET_LEARNING_REQUESTED,
+    WEEKDAYS,
 )
 
 _SETTING_FIELDS = (
@@ -83,15 +78,12 @@ _SETTING_FIELDS = (
     CONF_FALLBACK_MINUTES,
     CONF_MAX_WARMUP_MINUTES,
     CONF_DESTINATION_HOME_VALUE,
-    CONF_SMART_SCHEDULE_ENABLED,
     CONF_SMART_COMFORT_SCHEDULE,
     CONF_SMART_NIGHT_START,
     CONF_SMART_NIGHT_END,
     CONF_SMART_NIGHT_TEMPERATURE,
-    CONF_SMART_DAYTIME_DROP,
 )
 
-_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -154,9 +146,6 @@ def _entity_schema() -> vol.Schema:
             ),
             vol.Required(CONF_HOME_ZONE): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="zone")
-            ),
-            vol.Required(CONF_SCHEDULE): selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="schedule")
             ),
             vol.Required(CONF_DESTINATION): selector.EntitySelector(),
             vol.Optional(CONF_ARRIVAL_TIME): _NullableEntitySelector(),
@@ -260,7 +249,6 @@ def _normalize_entity_input(user_input: dict[str, Any]) -> dict[str, Any]:
         CONF_CLIMATE: user_input[CONF_CLIMATE],
         CONF_PERSONS: list(user_input[CONF_PERSONS]),
         CONF_HOME_ZONE: user_input[CONF_HOME_ZONE],
-        CONF_SCHEDULE: user_input[CONF_SCHEDULE],
         CONF_DESTINATION: user_input[CONF_DESTINATION],
         CONF_ARRIVAL_TIME: user_input.get(CONF_ARRIVAL_TIME) or None,
         CONF_WEATHER: user_input.get(CONF_WEATHER) or None,
@@ -290,7 +278,6 @@ def _validate_entities(
         (CONF_CLIMATE, [user_input[CONF_CLIMATE]]),
         (CONF_PERSONS, persons),
         (CONF_HOME_ZONE, [user_input[CONF_HOME_ZONE]]),
-        (CONF_SCHEDULE, [user_input[CONF_SCHEDULE]]),
         (CONF_DESTINATION, [user_input[CONF_DESTINATION]]),
         (
             CONF_ARRIVAL_TIME,
@@ -363,11 +350,6 @@ def _default_settings(hass: HomeAssistant, capabilities: _ClimateCapabilities) -
         if capabilities.temperature_unit == UnitOfTemperature.FAHRENHEIT
         else DEFAULT_SMART_NIGHT_TEMPERATURE_C
     )
-    smart_daytime_drop = (
-        DEFAULT_SMART_DAYTIME_DROP_F
-        if capabilities.temperature_unit == UnitOfTemperature.FAHRENHEIT
-        else DEFAULT_SMART_DAYTIME_DROP_C
-    )
     active_mode = (
         HVACMode.HEAT
         if HVACMode.HEAT in capabilities.active_modes
@@ -381,12 +363,10 @@ def _default_settings(hass: HomeAssistant, capabilities: _ClimateCapabilities) -
         CONF_FALLBACK_MINUTES: DEFAULT_FALLBACK_MINUTES,
         CONF_MAX_WARMUP_MINUTES: DEFAULT_MAX_WARMUP_MINUTES,
         CONF_DESTINATION_HOME_VALUE: None,
-        CONF_SMART_SCHEDULE_ENABLED: DEFAULT_SMART_SCHEDULE_ENABLED,
         CONF_SMART_COMFORT_SCHEDULE: DEFAULT_SMART_COMFORT_SCHEDULE,
         CONF_SMART_NIGHT_START: DEFAULT_SMART_NIGHT_START,
         CONF_SMART_NIGHT_END: DEFAULT_SMART_NIGHT_END,
         CONF_SMART_NIGHT_TEMPERATURE: _snap_temperature(smart_night_temperature, capabilities),
-        CONF_SMART_DAYTIME_DROP: smart_daytime_drop,
     }
 
 
@@ -440,16 +420,9 @@ def _settings_schema(
             CONF_MAX_WARMUP_MINUTES, default=defaults[CONF_MAX_WARMUP_MINUTES]
         ): _SemanticNumberSelector(duration_config),
         vol.Optional(CONF_DESTINATION_HOME_VALUE): selector.TextSelector(),
-        vol.Optional(CONF_SMART_SCHEDULE_ENABLED, default=defaults[CONF_SMART_SCHEDULE_ENABLED]): selector.BooleanSelector(),
-        vol.Optional(CONF_SMART_COMFORT_SCHEDULE, default=defaults[CONF_SMART_COMFORT_SCHEDULE]): selector.TextSelector(
-            selector.TextSelectorConfig(multiline=True)
-        ),
         vol.Optional(CONF_SMART_NIGHT_START, default=defaults[CONF_SMART_NIGHT_START]): selector.TextSelector(),
         vol.Optional(CONF_SMART_NIGHT_END, default=defaults[CONF_SMART_NIGHT_END]): selector.TextSelector(),
         vol.Optional(CONF_SMART_NIGHT_TEMPERATURE, default=defaults[CONF_SMART_NIGHT_TEMPERATURE]): _SemanticNumberSelector(smart_temperature_config),
-        vol.Optional(CONF_SMART_DAYTIME_DROP, default=defaults[CONF_SMART_DAYTIME_DROP]): _SemanticNumberSelector(
-            selector.NumberSelectorConfig(min=0, max=9 if capabilities.temperature_unit == UnitOfTemperature.FAHRENHEIT else 5, step="any", mode=selector.NumberSelectorMode.BOX, unit_of_measurement=capabilities.temperature_unit)
-        ),
     }
     if include_reset:
         schema[vol.Optional(CONF_RESET_LEARNING, default=False)] = selector.BooleanSelector()
@@ -493,16 +466,12 @@ def _validate_settings(
     normalized[CONF_DESTINATION_HOME_VALUE] = (
         stripped if isinstance(override, str) and (stripped := override.strip()) else None
     )
-    enabled = user_input.get(CONF_SMART_SCHEDULE_ENABLED, defaults.get(CONF_SMART_SCHEDULE_ENABLED, False))
-    if not isinstance(enabled, bool):
-        return {CONF_SMART_SCHEDULE_ENABLED: "invalid_smart_schedule"}, None
-    normalized[CONF_SMART_SCHEDULE_ENABLED] = enabled
     raw_schedule = user_input.get(CONF_SMART_COMFORT_SCHEDULE, defaults.get(CONF_SMART_COMFORT_SCHEDULE, "{}"))
     try:
         schedule = json.loads(raw_schedule, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value))) if isinstance(raw_schedule, str) else raw_schedule
     except (ValueError, TypeError):
         return {CONF_SMART_COMFORT_SCHEDULE: "invalid_comfort_schedule"}, None
-    if not isinstance(schedule, dict) or any(day not in _WEEKDAYS for day in schedule):
+    if not isinstance(schedule, dict) or any(day not in WEEKDAYS for day in schedule):
         return {CONF_SMART_COMFORT_SCHEDULE: "invalid_comfort_schedule"}, None
     for periods in schedule.values():
         if not isinstance(periods, list):
@@ -512,7 +481,7 @@ def _validate_settings(
             if not isinstance(period, dict) or set(period) != {"start", "end"}:
                 return {CONF_SMART_COMFORT_SCHEDULE: "invalid_comfort_schedule"}, None
             start, end = period["start"], period["end"]
-            if not isinstance(start, str) or not _TIME_PATTERN.fullmatch(start) or not isinstance(end, str) or not _TIME_PATTERN.fullmatch(end):
+            if not isinstance(start, str) or not _TIME_PATTERN.fullmatch(start) or not isinstance(end, str) or not (end == "24:00" or _TIME_PATTERN.fullmatch(end)):
                 return {CONF_SMART_COMFORT_SCHEDULE: "invalid_comfort_schedule"}, None
             start_minute = int(start[:2]) * 60 + int(start[3:])
             end_minute = int(end[:2]) * 60 + int(end[3:])
@@ -533,18 +502,13 @@ def _validate_settings(
     if not capabilities.min_temp <= night_temperature <= normalized[CONF_HIGH_TEMP] or not _temperature_matches_step(night_temperature, capabilities):
         return {CONF_SMART_NIGHT_TEMPERATURE: "smart_temperature_out_of_range"}, None
     normalized[CONF_SMART_NIGHT_TEMPERATURE] = night_temperature
-    drop = _finite_number(user_input.get(CONF_SMART_DAYTIME_DROP, defaults.get(CONF_SMART_DAYTIME_DROP)))
-    max_drop = 9 if capabilities.temperature_unit == UnitOfTemperature.FAHRENHEIT else 5
-    if drop is None or not 0 <= drop <= max_drop:
-        return {CONF_SMART_DAYTIME_DROP: "invalid_daytime_drop"}, None
-    normalized[CONF_SMART_DAYTIME_DROP] = drop
     return {}, normalized
 
 
 class CentralHeatingControllerConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle setup for Central Heating Controller."""
 
-    VERSION = 1
+    VERSION = 2
 
     _entity_input: dict[str, Any]
     _capabilities: _ClimateCapabilities

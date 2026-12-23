@@ -31,5 +31,5 @@ class ControllerHeatBlastButton(ControllerEntity, ButtonEntity):
         super().__init__(coordinator, entry_id, HEAT_BLAST_DESCRIPTION)
 
     async def async_press(self) -> None:
-        """Start a heat blast when Auto mode is enabled."""
+        """Start an hour's boost."""
         await self.coordinator.async_start_blast()

@@ -50,7 +50,7 @@ class ControllerAutoModeSwitch(ControllerEntity, SwitchEntity):
 
 
 class SmartHeatingControlSwitch(ControllerEntity, SwitchEntity):
-    """Explicitly opt into guarded intelligent targets; upgrades default to off."""
+    """Let heating start early to be warm on time, once learning is ready."""
 
     def __init__(self, coordinator: ControllerCoordinator, entry_id: str) -> None:
         super().__init__(coordinator, entry_id, SwitchEntityDescription(

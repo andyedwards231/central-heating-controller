@@ -85,7 +85,6 @@ class ControllerStatusSensor(ControllerEntity, SensorEntity):
         data = self.coordinator.data
         values = {
             "climate_entity": self.coordinator.config["climate_entity"],
-            "schedule_entity": self.coordinator.config["schedule_entity"],
             "reason": data.result.reason,
             "current_temperature": data.current_temperature,
             "effective_target_temperature": data.result.target_temperature,
@@ -241,9 +240,9 @@ class PredictedHeatingCostSensor(ControllerEntity, SensorEntity):
 
 
 class SmartHeatingPlanSensor(ControllerEntity, SensorEntity):
-    """Expose the proposed or active intelligent schedule."""
+    """Expose the comfort times and when heating starts to meet them."""
 
-    _unrecorded_attributes = frozenset({"forecast", "settings", "gap_drops"})
+    _unrecorded_attributes = frozenset({"forecast", "settings", "warm_ups"})
 
     def __init__(self, coordinator: ControllerCoordinator, entry_id: str) -> None:
         super().__init__(coordinator, entry_id, SensorEntityDescription(
@@ -260,7 +259,7 @@ class SmartHeatingPlanSensor(ControllerEntity, SensorEntity):
 
 
 class SmartHeatingReadinessSensor(ControllerEntity, SensorEntity):
-    """Explain the learning and safety checks required for intelligent control."""
+    """Explain what learning still needs before heating can start early."""
 
     _unrecorded_attributes = frozenset({"checks", "blockers"})
 

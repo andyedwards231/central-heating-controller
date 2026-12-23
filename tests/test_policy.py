@@ -52,6 +52,17 @@ BASE = dict(
             {
                 "auto_mode": False,
                 "blast_active": True,
+                "blast_target": 21.0,
+                "manual_override_target": 18.5,
+            },
+            ControllerStatus.HEAT_BLAST,
+            21.0,
+            "heat",
+            "blast_active",
+        ),
+        (
+            {
+                "auto_mode": False,
                 "manual_override_target": 18.5,
                 "occupied": False,
                 "schedule_high": True,
@@ -110,14 +121,28 @@ BASE = dict(
             ControllerStatus.HIGH,
             20.0,
             "heat",
-            "schedule_on",
+            "comfort_time",
+        ),
+        (
+            {"schedule_high": True, "night": True, "night_temperature": 16.0},
+            ControllerStatus.HIGH,
+            20.0,
+            "heat",
+            "comfort_time",
+        ),
+        (
+            {"night": True, "night_temperature": 16.0},
+            ControllerStatus.LOW,
+            16.0,
+            "heat",
+            "night",
         ),
         (
             {},
             ControllerStatus.LOW,
             17.0,
             "heat",
-            "schedule_off_or_unavailable",
+            "daytime",
         ),
     ],
 )
@@ -162,7 +187,7 @@ def test_controller_status_values_are_ordered() -> None:
         ),
         (ControlInputs(**BASE), "occupied", False),
         (
-            ControlResult(ControllerStatus.LOW, 17.0, "heat", "schedule_off_or_unavailable"),
+            ControlResult(ControllerStatus.LOW, 17.0, "heat", "daytime"),
             "reason",
             "changed",
         ),

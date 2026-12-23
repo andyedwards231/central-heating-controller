@@ -53,6 +53,9 @@ class ControlInputs:
     eco_temperature: float
     active_hvac_mode: str
     evaluated_at: datetime
+    blast_target: float | None = None
+    night: bool = False
+    night_temperature: float | None = None
 
 
 @dataclass(frozen=True)
@@ -77,18 +80,25 @@ class PersistentState:
     """
 
     auto_mode: bool = True
-    smart_control_enabled: bool = False
+    # Starting early for comfort times: on unless someone turns it off, and only
+    # used once learning has passed its checks (``smart_control_proven``).
+    smart_control_enabled: bool = True
+    smart_control_proven: bool = False
     forced_away: bool = False
     away_seen_absent: list[str] = field(default_factory=list)
     away_selected_at: datetime | None = None
     blast_until: datetime | None = None
+    blast_target: float | None = None
     manual_override_target: float | None = None
     manual_override_fingerprint: tuple[JsonPrimitive, ...] | None = None
     learned_rate: float | None = None
     learned_sample_count: int = 0
     thermal_model: dict = field(default_factory=dict)
     forecast_accuracy: dict = field(default_factory=dict)
+    # Set by "reset learning": nothing recorded before this is learned from.
+    learning_since: datetime | None = None
     heating_cost: dict = field(default_factory=dict)
+    history: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

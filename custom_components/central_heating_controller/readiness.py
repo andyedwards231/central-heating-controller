@@ -44,8 +44,13 @@ def evaluate_readiness(
     cost_calibration: dict,
     rate_available: bool,
     gas_fresh: bool | None = None,
+    proven: bool = False,
 ) -> dict:
     """Evaluate whether the supplied forecast, plan and recent evidence are ready.
+
+    ``proven`` means these sensors have already passed every check for an hour.
+    From then on the accuracy goals are held a little more loosely, so a windy
+    day or a restart does not send a finished learner back to the start.
 
     This function is deliberately stateless. It validates all inputs locally,
     treats malformed values as failed checks and returns display-ready details
@@ -93,20 +98,20 @@ def evaluate_readiness(
 
     plan_points = plan.get("forecast") if isinstance(plan, dict) else None
     plan_ok = (
-        isinstance(plan, dict) and plan.get("feasible") is True
-        and plan.get("provisional") is False and isinstance(plan_points, list) and bool(plan_points)
+        isinstance(plan, dict) and plan.get("provisional") is False and isinstance(plan_points, list) and bool(plan_points)
     )
     if not isinstance(plan, dict):
         plan_detail = "Plan data is missing or invalid."
-    elif plan.get("feasible") is not True:
-        plan_detail = "The current plan is not marked feasible."
     elif plan.get("provisional") is not False:
         plan_detail = "The current plan is provisional."
     elif not isinstance(plan_points, list) or not plan_points:
-        plan_detail = "The current plan has no heating schedule to follow."
+        plan_detail = "No start times have been worked out yet."
     else:
-        plan_detail = "The current plan is feasible and non-provisional."
-    add("plan_feasible", "Feasible heating plan", plan_ok, plan_detail)
+        plan_detail = "Start times are being worked out."
+    # A house that is still cold as a comfort period begins used to fail here,
+    # which restarted the final hour of checks most days. The plan is already
+    # the best start the heating can manage, so only a missing plan counts.
+    add("plan", "Heating plan", plan_ok, plan_detail)
 
     if isinstance(input_checks, list):
         if not input_checks:
@@ -152,7 +157,7 @@ def evaluate_readiness(
                             "detail": "A matched gas interval from the last 72 hours is available."
                             if gas_fresh is True else "A matched gas interval from the last 72 hours is unavailable."})
 
-    _add_accuracy_checks(checks, current, accuracy)
+    _add_accuracy_checks(checks, current, accuracy, proven)
     blockers = [str(check["label"]) for check in checks if check["passed"] is not True]
     cost_blockers = [str(check["label"]) for check in cost_checks if check["passed"] is not True]
     return {"ready": not blockers, "checks": checks, "blockers": blockers,
@@ -181,13 +186,18 @@ def _calibration_counts(calibration: object) -> str:
     )
 
 
-def _add_accuracy_checks(checks: list[dict[str, object]], now: datetime | None, accuracy: object) -> None:
+def _add_accuracy_checks(
+    checks: list[dict[str, object]], now: datetime | None, accuracy: object, proven: bool = False
+) -> None:
+    slack = 1.5 if proven else 1.0
+    max_age_hours = 48 if proven else 6
     requirements = {
         "1h": (24, 0.3, 0.2, 3, 48.0),
         "6h": (12, 0.5, 0.3, 3, 48.0),
         "24h": (6, 1.0, 0.5, 2, 24.0),
     }
     for horizon, (min_count, max_mae, max_bias, min_dates, min_span) in requirements.items():
+        max_mae, max_bias = max_mae * slack, max_bias * slack
         data = accuracy.get(horizon) if isinstance(accuracy, dict) else None
         valid_data = isinstance(data, dict)
         count = _whole_count(data.get("count")) if valid_data else None
@@ -196,7 +206,7 @@ def _add_accuracy_checks(checks: list[dict[str, object]], now: datetime | None, 
         dates = _whole_count(data.get("distinct_dates")) if valid_data else None
         span = _number(data.get("span_hours")) if valid_data else None
         latest = _timestamp(data.get("latest_at")) if valid_data else None
-        fresh = now is not None and latest is not None and latest <= now and now - latest <= timedelta(hours=6)
+        fresh = now is not None and latest is not None and latest <= now and now - latest <= timedelta(hours=max_age_hours)
         structurally_valid = (
             count is not None and count <= 168
             and dates is not None and dates <= 8 and dates <= count
@@ -215,17 +225,20 @@ def _add_accuracy_checks(checks: list[dict[str, object]], now: datetime | None, 
         else:
             coverage_text = f"; {dates}/{min_dates} dates over {span:.1f}/{min_span:g} hours"
         if latest is None:
-            freshness_text = "; latest sample time is missing or invalid (must be within 6 hours)"
+            freshness_text = f"; latest sample time is missing or invalid (must be within {max_age_hours} hours)"
         elif now is None:
             freshness_text = "; current time is invalid"
         elif latest > now:
             freshness_text = "; latest sample is in the future"
         else:
             age_hours = (now - latest).total_seconds() / 3600
-            freshness_text = f"; latest sample {age_hours:.1f} hours ago (maximum 6 hours)"
+            freshness_text = f"; latest sample {age_hours:.1f} hours ago (maximum {max_age_hours} hours)"
         checks.append({
             "key": f"accuracy_{horizon}",
             "label": f"Recent {horizon} forecast accuracy",
             "passed": bool(ok),
             "detail": measured + coverage_text + freshness_text + ("." if ok else ". More recent, accurate observations are needed."),
+            "count": count, "needed": min_count,
+            "error_c": round(mae, 2) if mae is not None else None,
+            "accurate": bool(quality or (structurally_valid and count < min_count and mae <= max_mae)),
         })

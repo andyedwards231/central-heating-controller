@@ -1,11 +1,10 @@
-"""Exercise thermostat writes and failure recovery for opt-in intelligent heating."""
+"""Early start: when it may control the thermostat, and what happens when it cannot."""
 
 from datetime import timedelta
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from homeassistant.core import Event
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.central_heating_controller.models import PersistentState
@@ -25,11 +24,12 @@ async def environment(hass, monkeypatch):
         await coordinator.async_shutdown()
 
 
-async def controller(hass, *, enabled=False):
+async def controller(hass, *, enabled=False, proven=None):
     _set_baseline_states(hass)
     _set_forecast_states(hass)
     coordinator, _ = await _setup_coordinator(hass, data=_forecast_config(),
-        state=PersistentState(smart_control_enabled=enabled, thermal_model={
+        state=PersistentState(
+            smart_control_enabled=enabled, smart_control_proven=enabled if proven is None else proven, thermal_model={
             "version": 2, "sources": ["climate.hallway", "sensor.outdoor_temperature", None],
             "rows": [], "policy_rows": [],
         }))
@@ -65,32 +65,27 @@ def temperatures(calls):
             if call.args[:2] == ("climate", "set_temperature")]
 
 
-async def test_default_preview_never_applies_ready_plan(hass, environment):
+async def test_early_start_turned_off_never_applies_a_ready_plan(hass, environment):
     coordinator = await controller(hass)
     ready_pipeline(coordinator)
     environment.reset_mock()
     await refresh(coordinator)
     assert temperatures(environment) == [17]
-    assert coordinator.data.result.reason == "schedule_off_or_unavailable"
+    assert coordinator.data.result.reason == "daytime"
     assert coordinator.data.smart_readiness["control_state"] == "preview"
     assert coordinator.data.smart_plan["preview"] is True
 
 
-async def test_smart_plan_exposes_configured_schedule_entity_and_cached_timetable(hass, environment):
-    coordinator = await controller(hass)
-    coordinator.forecast_inputs._cache[("schedule", "schedule.heating")] = (
-        0,
-        {"monday": [{"from": "06:30:00", "to": "08:00:00", "data": {"temperature": 21}}]},
-    )
-
-    plan = await coordinator._async_smart_preview(NOW, coordinator.data, True, False)
-
-    assert plan["schedule_entity"] == "schedule.heating"
-    assert plan["existing_schedule"]["monday"] == [{"start": "06:30", "end": "08:00"}]
-    assert "data" not in plan["existing_schedule"]["monday"][0]
+async def test_until_it_has_proved_itself_the_comfort_times_go_straight_to_the_thermostat(hass, environment):
+    coordinator = await controller(hass, enabled=True, proven=False)
+    ready_pipeline(coordinator)
+    environment.reset_mock()
+    await refresh(coordinator)
+    assert temperatures(environment) == [17]
+    assert coordinator.data.smart_readiness["control_state"] == "fallback"
 
 
-async def test_opted_in_ready_controller_sends_only_smart_target_and_scores_it(hass, environment):
+async def test_early_start_sends_only_its_own_target(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     environment.reset_mock()
@@ -99,12 +94,11 @@ async def test_opted_in_ready_controller_sends_only_smart_target_and_scores_it(h
     assert coordinator.data.result.reason == "intelligent_schedule"
     assert coordinator.data.smart_plan["preview"] is False
     assert coordinator.data.smart_readiness["control_state"] == "active"
-    assert coordinator._async_temperature_forecast.await_args_list[0].kwargs["issue_accuracy"] is False
+    assert "smart_target" not in coordinator._async_temperature_forecast.await_args_list[0].kwargs
     assert coordinator._async_temperature_forecast.await_args_list[1].kwargs["smart_target"] is coordinator._smart_target
-    assert coordinator.forecast_accuracy.pending_count == 3
 
 
-async def test_readiness_failure_immediately_uses_existing_schedule(hass, environment):
+async def test_a_failed_check_goes_back_to_the_set_times_at_once(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator, ready=False)
     environment.reset_mock()
@@ -127,19 +121,20 @@ async def test_explicit_modes_always_override_opted_in_smart_targets(hass, envir
     assert coordinator.data.smart_readiness["control_state"] == "paused"
 
 
-@pytest.mark.parametrize("override,blast,expected", [(19, False, 19), (None, True, 20)])
+@pytest.mark.parametrize("override,blast,expected", [(19, False, 19), (None, True, 21)])
 async def test_manual_override_and_blast_keep_priority(hass, environment, override, blast, expected):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     if blast:
         coordinator.persistent_state.blast_until = NOW + timedelta(minutes=30)
+        coordinator.persistent_state.blast_target = 21
     else:
         hass.states.async_set("climate.hallway", "heat", {
             **hass.states.get("climate.hallway").attributes, "temperature": override,
         })
         coordinator.persistent_state.manual_override_target = override
         coordinator.persistent_state.manual_override_fingerprint = (
-            True, False, False, False, 20, 17, 14, "heat", coordinator._smart_period(NOW))
+            True, "daytime", False, False, 20, 17, 14, "heat", 16.0)
     environment.reset_mock()
     await refresh(coordinator)
     assert coordinator.data.result.target_temperature == expected
@@ -172,7 +167,6 @@ async def test_mode_change_during_planning_cannot_apply_stale_smart_target(hass,
     assert temperatures(environment) == []
     assert coordinator.data.result.hvac_mode == "off"
     assert coordinator.data.smart_readiness["control_state"] == "paused"
-    assert coordinator.forecast_accuracy.pending_count == 0
 
 
 @pytest.mark.parametrize("target", [float("nan"), 50, 10])
@@ -185,35 +179,43 @@ async def test_invalid_or_unbounded_plan_target_falls_back(hass, environment, ta
     assert coordinator.data.smart_readiness["control_state"] == "fallback"
 
 
-async def test_enable_requires_fresh_readiness_and_leaves_flag_off_on_rejection(hass):
-    coordinator = await controller(hass)
-    ready_pipeline(coordinator, ready=False)
-    with pytest.raises(HomeAssistantError, match="not ready"):
-        await coordinator.async_set_smart_control(True)
-    assert coordinator.persistent_state.smart_control_enabled is False
-
-
-async def test_explicit_enable_and_disable_are_persisted_and_disable_restores_legacy(hass, environment):
-    coordinator = await controller(hass)
+async def test_early_start_can_be_turned_off_and_on_at_any_time(hass, environment):
+    coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     with patch("custom_components.central_heating_controller.coordinator.dt_util.utcnow", return_value=NOW):
-        await coordinator.async_set_smart_control(True)
-        assert coordinator.persistent_state.smart_control_enabled is True
+        await coordinator.async_refresh()
         assert coordinator.data.smart_readiness["control_state"] == "active"
         environment.reset_mock()
         await coordinator.async_set_smart_control(False)
-    assert coordinator.persistent_state.smart_control_enabled is False
-    assert temperatures(environment) == [17]
-    assert coordinator.data.smart_readiness["control_state"] == "preview"
+        assert temperatures(environment) == [17]
+        assert coordinator.data.smart_readiness["control_state"] == "preview"
+        assert coordinator.persistent_state.smart_control_proven is True
+        await coordinator.async_set_smart_control(True)
+    assert coordinator.data.smart_readiness["control_state"] == "active"
+    with pytest.raises(TypeError):
+        await coordinator.async_set_smart_control("yes")
 
 
-async def test_corrupt_or_old_storage_never_opts_in(hass):
+async def test_a_choice_that_could_not_be_saved_is_not_kept(hass):
+    coordinator = await controller(hass, enabled=True)
+    coordinator.store.async_save = AsyncMock(side_effect=RuntimeError("disk full"))
+    with pytest.raises(RuntimeError):
+        await coordinator.async_set_smart_control(False)
+    assert coordinator.persistent_state.smart_control_enabled is True
+
+
+async def test_saved_state_from_older_versions_waits_for_a_fresh_proof(hass):
+    """Early start is on unless turned off here, but always has to prove itself."""
     store = ControllerStore(hass, "test")
-    for raw in ({}, {"smart_control_enabled": "true"}, {"smart_control_enabled": 1}):
+    for raw in ({}, {"smart_control_enabled": False}, {"smart_control_enabled": True},
+                {"early_start": "no", "early_start_proven": 1}):
         store._store.async_load = AsyncMock(return_value=raw)
-        assert (await store.async_load()).smart_control_enabled is False
-    store._store.async_load = AsyncMock(return_value={"smart_control_enabled": True})
-    assert (await store.async_load()).smart_control_enabled is True
+        state = await store.async_load()
+        assert state.smart_control_enabled is True
+        assert state.smart_control_proven is False
+    store._store.async_load = AsyncMock(return_value={"early_start": False, "early_start_proven": True})
+    state = await store.async_load()
+    assert (state.smart_control_enabled, state.smart_control_proven) == (False, True)
 
 
 async def test_native_step_grid_is_used_in_both_simulation_and_command(hass):
@@ -225,9 +227,9 @@ async def test_native_step_grid_is_used_in_both_simulation_and_command(hass):
     assert coordinator._safe_smart_target(NOW, replace(coordinator.data, temperature_capabilities=cap)) == 18.5
 
 
-async def test_real_readiness_requires_uninterrupted_hour_and_drops_on_stale_demand(hass):
-    """Exercise real evaluator, timestamps and stability instead of bypassing gates."""
-    coordinator = await controller(hass)
+async def readiness_bench(hass):
+    """The real checks and clock, with learning that is already good enough."""
+    coordinator = await controller(hass, enabled=True, proven=False)
     hass.config_entries.async_update_entry(coordinator.entry, options=dict(coordinator.entry.options) | {
         CONF_GAS_RATE: "sensor.gas_rate", CONF_HEATING_ACTIVITY: "sensor.demand",
     })
@@ -237,7 +239,7 @@ async def test_real_readiness_requires_uninterrupted_hour_and_drops_on_stale_dem
         "nonheating_samples": 3, "distinct_dates": 1,
         "latest_interval_end": (NOW - timedelta(days=5)).isoformat(),
     })
-    coordinator.forecast_accuracy.readiness_metrics = Mock(side_effect=lambda now: {
+    coordinator.forecast_accuracy.readiness_metrics = Mock(side_effect=lambda now, tolerance_c: {
         h: {"count": count, "mae_c": .1, "bias_c": 0, "distinct_dates": 3,
             "span_hours": 50, "latest_at": now.isoformat()}
         for h, count in (("1h", 24), ("6h", 12), ("24h", 6))})
@@ -246,70 +248,87 @@ async def test_real_readiness_requires_uninterrupted_hour_and_drops_on_stale_dem
         "heating_response_learned": True, "demand_model_learned": True,
     })
 
-    timetable = {"monday": [{"start": "07:00", "end": "09:00"}]}
-
-    def evaluate(at, *, stale=False):
+    def evaluate(at, *, silent=timedelta(0)):
         for entity in ("climate.hallway", "sensor.outdoor_temperature", "sensor.demand"):
             hass.states.get(entity).last_reported = at
-        if stale:
-            hass.states.get("sensor.demand").last_reported = at - timedelta(minutes=31)
+        hass.states.get("sensor.demand").last_reported = at - silent
         plan = {"generated_at": at.isoformat(), "forecast": [{"temperature": 20}],
-                "feasible": True, "provisional": False, "existing_schedule": timetable}
+                "feasible": False, "provisional": False}
         with patch("custom_components.central_heating_controller.coordinator.dt_util.utcnow", return_value=at):
             return coordinator._smart_readiness(at, state, plan, True, False)
 
+    return coordinator, evaluate
+
+
+async def test_an_hour_of_passing_every_check_proves_early_start_once(hass):
+    coordinator, evaluate = await readiness_bench(hass)
     first = evaluate(NOW)
     assert [c["key"] for c in first["checks"] if not c["passed"]] == ["stable"]
-    assert first["cost_status"]["available"] is False
-    for minute in range(1, 61):
+    assert first["steady_minutes"] == 0
+    for minute in range(1, 60):
         result = evaluate(NOW + timedelta(minutes=minute))
-    assert result["ready"] is True
+        assert (result["ready"], result["steady_minutes"]) == (False, minute)
+    assert coordinator.persistent_state.smart_control_proven is False
+    result = evaluate(NOW + timedelta(minutes=60))
+    assert (result["ready"], result["steady_minutes"]) == (True, 60)
+    assert coordinator.persistent_state.smart_control_proven is True
+    assert coordinator._learning_dirty is True  # Saved with the next minute.
+
+    # Unknown costs never hold heating back.
     assert result["cost_status"]["available"] is False
-    # Crossing the already-planned morning boundary refreshes the schedule
-    # but should not hand control back for the first hour of comfort.
-    old_schedule = hass.states.get("schedule.heating")
-    hass.states.async_set("schedule.heating", "on")
-    with patch.object(coordinator, "_start_event_worker"):
-        coordinator._handle_state_change(Event("state_changed", {
-            "entity_id": "schedule.heating", "old_state": old_schedule,
-            "new_state": hass.states.get("schedule.heating"),
-        }))
     coordinator.heating_cost_model.calibration.side_effect = RuntimeError("bad gas history")
-    throwing_calibration = evaluate(NOW + timedelta(minutes=61))
-    assert throwing_calibration["ready"] is True
-    assert throwing_calibration["cost_status"]["available"] is False
+    assert evaluate(NOW + timedelta(minutes=61))["ready"] is True
     coordinator.heating_cost_model.calibration.side_effect = None
     coordinator.heating_cost_model.calibration.return_value = None
-    malformed_calibration = evaluate(NOW + timedelta(minutes=62))
-    assert malformed_calibration["ready"] is True
-    assert malformed_calibration["cost_status"]["available"] is False
-    # Editing a timetable changes the planning context even while its state is on.
-    timetable = {"monday": [{"start": "06:30", "end": "09:00"}]}
-    assert evaluate(NOW + timedelta(minutes=62, seconds=30))["ready"] is False
-    stale = evaluate(NOW + timedelta(minutes=63), stale=True)
-    assert stale["ready"] is False
-    assert "Heating activity signal" in stale["blockers"]
-    assert evaluate(NOW + timedelta(minutes=64))["ready"] is False
-    # A gap in actual coordinator checks must not count as uninterrupted success.
-    assert evaluate(NOW + timedelta(hours=3))["ready"] is False
+    assert evaluate(NOW + timedelta(minutes=62))["ready"] is True
+
+    # A dead sensor pauses it only while it lasts, and so does a restart.
+    dead = evaluate(NOW + timedelta(minutes=63), silent=timedelta(hours=25))
+    assert dead["ready"] is False
+    assert "Heating activity signal" in dead["blockers"]
+    assert evaluate(NOW + timedelta(minutes=64))["ready"] is True
+    assert evaluate(NOW + timedelta(hours=3))["ready"] is True
 
 
-async def test_reset_learning_also_removes_live_opt_in(hass):
+async def test_the_first_hour_has_to_be_uninterrupted(hass):
+    coordinator, evaluate = await readiness_bench(hass)
+    for minute in range(40):
+        evaluate(NOW + timedelta(minutes=minute))
+    assert evaluate(NOW + timedelta(minutes=40), silent=timedelta(hours=25))["steady_minutes"] == 0
+    assert evaluate(NOW + timedelta(minutes=41))["steady_minutes"] == 0
+    assert evaluate(NOW + timedelta(minutes=42))["steady_minutes"] == 1
+    # Time nobody was watching does not count either.
+    assert evaluate(NOW + timedelta(minutes=110))["steady_minutes"] == 0
+    assert coordinator.persistent_state.smart_control_proven is False
+
+
+async def test_a_sensor_that_only_reports_changes_does_not_interrupt_the_hour(hass):
+    """Thermostats are often silent for hours while nothing changes."""
+    _, evaluate = await readiness_bench(hass)
+    for minute in range(61):
+        result = evaluate(NOW + timedelta(minutes=minute), silent=timedelta(hours=5))
+    assert result["ready"] is True
+
+
+async def test_starting_learning_again_needs_a_new_proof(hass):
     coordinator = await controller(hass, enabled=True)
     coordinator._smart_healthy_since = NOW - timedelta(hours=1)
     await coordinator.async_reset_learning()
-    assert coordinator.persistent_state.smart_control_enabled is False
+    assert coordinator.persistent_state.smart_control_enabled is True
+    assert coordinator.persistent_state.smart_control_proven is False
+    assert coordinator.persistent_state.learning_since is not None
     assert coordinator._smart_healthy_since is None
 
 
-async def test_changed_learning_sources_do_not_reuse_live_consent(hass):
+async def test_a_different_sensor_needs_a_new_proof(hass):
     _set_baseline_states(hass)
     _set_forecast_states(hass)
     coordinator, _ = await _setup_coordinator(hass, data=_forecast_config(), state=PersistentState(
-        smart_control_enabled=True,
+        smart_control_enabled=True, smart_control_proven=True,
         thermal_model={"version": 2, "sources": ["climate.different_room", "sensor.outdoor_temperature", None]},
     ))
-    assert coordinator.persistent_state.smart_control_enabled is False
+    assert coordinator.persistent_state.smart_control_enabled is True
+    assert coordinator.persistent_state.smart_control_proven is False
 
 
 @pytest.mark.parametrize("change,expected", [("off", None), ("away", 14), ("disable", 17), ("blast", 20), ("manual", 19)])
@@ -342,7 +361,7 @@ async def test_priority_change_while_mode_command_is_awaiting_blocks_old_target(
     assert coordinator.data.smart_readiness["control_state"] != "active"
 
 
-async def test_setting_change_during_plan_uses_new_legacy_target(hass, environment):
+async def test_setting_change_during_plan_uses_the_new_setting(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     plan = coordinator._async_smart_preview.return_value
@@ -369,7 +388,7 @@ async def test_failed_mode_write_never_sends_smart_target_or_claims_active(hass,
     assert coordinator.data.smart_readiness["ready"] is False
 
 
-async def test_unexpected_planning_error_restores_legacy_in_same_cycle(hass, environment):
+async def test_unexpected_planning_error_restores_the_set_times_in_same_cycle(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     coordinator._async_smart_preview.side_effect = RuntimeError("Unexpected planning error")
@@ -391,7 +410,7 @@ async def test_throwing_gas_cost_estimate_does_not_deactivate_smart_control(hass
     assert coordinator.persistent_state.smart_control_enabled is True
 
 
-async def test_disable_during_target_write_immediately_restores_existing_schedule(hass, environment):
+async def test_disable_during_target_write_immediately_restores_the_set_times(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     async def service(domain, name, data, **kwargs):
@@ -403,10 +422,9 @@ async def test_disable_during_target_write_immediately_restores_existing_schedul
     assert temperatures(environment) == [18.5, 17]
     assert coordinator.data.result.target_temperature == 17
     assert coordinator.data.smart_readiness["control_state"] == "preview"
-    assert coordinator.forecast_accuracy.pending_count == 0
 
 
-async def test_rejected_smart_target_attempts_legacy_target_in_same_cycle(hass, environment):
+async def test_rejected_smart_target_attempts_the_set_target_in_same_cycle(hass, environment):
     coordinator = await controller(hass, enabled=True)
     ready_pipeline(coordinator)
     async def service(domain, name, data, **kwargs):

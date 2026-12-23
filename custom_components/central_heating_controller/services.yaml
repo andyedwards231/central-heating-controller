@@ -1,57 +1,68 @@
-set_smart_schedule:
-  name: Set smart schedule
-  description: Update the smart heating schedule preview for a controller.
+boost:
+  name: Boost
+  description: Heat to one degree above the comfort temperature for a while, in any mode.
   fields:
-    entity_id:
-      name: Controller entity
-      description: An entity belonging to the Central Heating Controller entry to update.
-      required: true
+    minutes:
+      name: Minutes
+      description: How long to boost for.
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 240
+          step: 5
+          unit_of_measurement: min
+    entity_id: &controller
+      name: Controller
+      description: Only needed when there is more than one controller. Any of its entities will do.
       selector:
         entity:
           integration: central_heating_controller
           multiple: true
-    enabled:
-      name: Enabled
-      description: Enable or disable smart schedule preview planning.
-      required: true
-      selector:
-        boolean:
+stop_boost:
+  name: Stop boost
+  description: End a boost now and go back to the current mode.
+  fields:
+    entity_id: *controller
+set_comfort_times:
+  name: Set comfort times
+  description: Change the comfort times, night hours or temperatures. Anything left out stays as it is.
+  fields:
     weekly_schedule:
-      name: Weekly schedule
-      description: Map weekday names to lists of same-day periods; each start must be before its end.
-      required: true
+      name: Weekly comfort times
+      description: >-
+        Weekdays, each with a list of start and end times. A day left out goes back to the default times.
+        A day with an empty list has no comfort times.
       example: '{"monday":[{"start":"06:30","end":"08:00"}]}'
       selector:
         object:
     night_start:
       name: Night starts
-      required: true
+      description: Local time as HH:MM.
       example: "23:00"
-      description: Local time in HH:MM format.
       selector:
         text:
     night_end:
       name: Night ends
-      required: true
+      description: Local time as HH:MM.
       example: "07:00"
-      description: Local time in HH:MM format.
       selector:
         text:
-    night_temperature:
-      name: Night temperature
-      required: true
-      selector:
+    comfort_temperature:
+      name: Comfort temperature
+      selector: &temperature
         number:
           min: 0
           max: 100
           step: any
           mode: box
-    daytime_drop:
-      name: Daytime temperature drop
-      required: true
-      selector:
-        number:
-          min: 0
-          max: 9
-          step: any
-          mode: box
+    daytime_temperature:
+      name: Daytime temperature
+      selector: *temperature
+    night_temperature:
+      name: Night temperature
+      selector: *temperature
+    away_temperature:
+      name: Away temperature
+      selector: *temperature
+    entity_id: *controller

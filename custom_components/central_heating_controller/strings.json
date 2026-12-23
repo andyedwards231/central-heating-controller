@@ -95,7 +95,6 @@
           "climate_entity": "Thermostat",
           "person_entities": "People",
           "home_zone_entity": "Home zone",
-          "schedule_entity": "Heating schedule",
           "destination_entity": "Destination",
           "arrival_time_entity": "Arrival time (optional)",
           "weather_entity": "Weather forecast (optional, hourly forecasts required)",
@@ -108,22 +107,18 @@
       },
       "settings": {
         "title": "Configure heating",
-        "description": "Choose the temperatures and warm-up limits used by the controller. Schedule planning starts in preview. Live control requires a separate opt-in after readiness checks pass. Comfort windows are day-by-day: each period must start before it ends and cannot cross midnight.",
+        "description": "Choose the temperatures. Comfort times start at 07:00–09:00 and 17:00–22:00 on weekdays, and 08:00–11:00 and 16:00–22:30 at weekends. Change them on the Heating screen in the sidebar.",
         "data": {
-          "active_hvac_mode": "Active HVAC mode",
-          "high_temperature": "High temperature",
-          "low_temperature": "Low temperature",
-          "eco_temperature": "Eco temperature",
-          "fallback_warmup_minutes": "Fallback warm-up duration",
-          "maximum_warmup_minutes": "Maximum warm-up duration",
+          "active_hvac_mode": "Thermostat mode when heating",
+          "high_temperature": "Comfort temperature",
+          "low_temperature": "Daytime temperature",
+          "eco_temperature": "Away temperature",
+          "fallback_warmup_minutes": "Warm-up time before arriving home, until learned",
+          "maximum_warmup_minutes": "Longest warm-up time before arriving home",
           "destination_home_value": "Destination value meaning home (optional)",
-          "smart_schedule_enabled": "Enable intelligent schedule planning",
-          "smart_comfort_schedule": "Weekly comfort periods (JSON)",
           "smart_night_start": "Night starts",
           "smart_night_end": "Night ends",
-          "smart_night_temperature": "Night temperature",
-          "smart_daytime_drop": "Daytime temperature drop",
-          "reset_learning": "Reset heating and cooling learning"
+          "smart_night_temperature": "Night temperature"
         }
       }
     },
@@ -139,16 +134,14 @@
       "unsupported_hvac_mode": "Select an active HVAC mode supported by the thermostat.",
       "temperature_out_of_range": "The temperature must be within the thermostat's supported range.",
       "temperature_step": "The temperature must match the thermostat's supported step.",
-      "temperature_order": "High temperature must be at least low temperature, and low temperature must be at least eco temperature.",
+      "temperature_order": "Comfort must be at least the daytime temperature, and daytime at least the away temperature.",
       "invalid_number": "Enter a finite number.",
       "invalid_duration": "Enter a duration from 5 to 360 minutes in 5-minute increments.",
       "warmup_order": "Fallback warm-up duration cannot exceed maximum warm-up duration.",
       "already_configured": "This thermostat is already controlled by another Central Heating Controller entry.",
-      "invalid_smart_schedule": "Choose whether to enable the smart schedule preview.",
-      "invalid_comfort_schedule": "Enter a weekly JSON object with valid, non-overlapping start and end times.",
+      "invalid_comfort_schedule": "Each comfort time must start before it ends, and times on one day can't overlap.",
       "invalid_smart_time": "Enter a time in 24-hour HH:MM format.",
-      "smart_temperature_out_of_range": "Night temperature must be within thermostat limits and no higher than the high temperature.",
-      "invalid_daytime_drop": "Daytime drop must be between 0 and 5 \u00b0C (or the equivalent in \u00b0F)."
+      "smart_temperature_out_of_range": "Night must be within the thermostat's limits and no higher than the comfort temperature."
     }
   },
   "issues": {
@@ -166,7 +159,6 @@
           "climate_entity": "Thermostat",
           "person_entities": "People",
           "home_zone_entity": "Home zone",
-          "schedule_entity": "Heating schedule",
           "destination_entity": "Destination",
           "arrival_time_entity": "Arrival time (optional)",
           "weather_entity": "Weather forecast (optional, hourly forecasts required)",
@@ -179,16 +171,19 @@
       },
       "settings": {
         "title": "Update heating settings",
-        "description": "Change control settings or request a one-time learning reset.",
+        "description": "Comfort times are set on the Heating screen in the sidebar.",
         "data": {
-          "active_hvac_mode": "Active HVAC mode",
-          "high_temperature": "High temperature",
-          "low_temperature": "Low temperature",
-          "eco_temperature": "Eco temperature",
-          "fallback_warmup_minutes": "Fallback warm-up duration",
-          "maximum_warmup_minutes": "Maximum warm-up duration",
+          "active_hvac_mode": "Thermostat mode when heating",
+          "high_temperature": "Comfort temperature",
+          "low_temperature": "Daytime temperature",
+          "eco_temperature": "Away temperature",
+          "fallback_warmup_minutes": "Warm-up time before arriving home, until learned",
+          "maximum_warmup_minutes": "Longest warm-up time before arriving home",
           "destination_home_value": "Destination value meaning home (optional)",
-          "reset_learning": "Reset heating and cooling learning"
+          "smart_night_start": "Night starts",
+          "smart_night_end": "Night ends",
+          "smart_night_temperature": "Night temperature",
+          "reset_learning": "Forget everything learned and start again"
         }
       }
     },
@@ -201,11 +196,14 @@
       "unsupported_hvac_mode": "Select an active HVAC mode supported by the thermostat.",
       "temperature_out_of_range": "The temperature must be within the thermostat's supported range.",
       "temperature_step": "The temperature must match the thermostat's supported step.",
-      "temperature_order": "High temperature must be at least low temperature, and low temperature must be at least eco temperature.",
+      "temperature_order": "Comfort must be at least the daytime temperature, and daytime at least the away temperature.",
       "invalid_number": "Enter a finite number.",
       "invalid_duration": "Enter a duration from 5 to 360 minutes in 5-minute increments.",
       "warmup_order": "Fallback warm-up duration cannot exceed maximum warm-up duration.",
-      "already_configured": "This thermostat is already controlled by another Central Heating Controller entry."
+      "already_configured": "This thermostat is already controlled by another Central Heating Controller entry.",
+      "invalid_comfort_schedule": "Each comfort time must start before it ends, and times on one day can't overlap.",
+      "invalid_smart_time": "Enter a time in 24-hour HH:MM format.",
+      "smart_temperature_out_of_range": "Night must be within the thermostat's limits and no higher than the comfort temperature."
     }
   }
 }

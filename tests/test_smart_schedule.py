@@ -1,5 +1,6 @@
-from datetime import datetime, timedelta
-from math import exp, sin
+"""The weekly comfort times, and how early heating starts to meet them."""
+
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -7,284 +8,220 @@ import pytest
 
 from custom_components.central_heating_controller.forecasting import ThermalForecaster
 from custom_components.central_heating_controller.smart_schedule import (
+    HeatingTimes,
+    full_week,
     is_comfort_window,
     parse_weekly_schedule,
     plan_smart_schedule,
 )
 
+LONDON = ZoneInfo("Europe/London")
+# Tuesday
+MIDNIGHT = datetime(2026, 1, 20, tzinfo=LONDON)
+WEEK = {"tuesday": [{"start": "07:00", "end": "09:00"}, {"start": "17:00", "end": "22:00"}],
+        "wednesday": [{"start": "07:00", "end": "09:00"}]}
 
-def test_schedule_parses_cross_midnight_window_and_week_wrap() -> None:
+
+class SimpleHouse:
+    """Warms 2°C an hour when heated and cools half a degree an hour when not."""
+
+    sample_count = 100
+    lag_learned = demand_model_learned = True
+
+    def __init__(self, warming=2.0, cooling=0.5):
+        self.warming, self.cooling = warming, cooling
+
+    def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
+        at = start.astimezone(timezone.utc)
+        end = at + timedelta(hours=hours)
+        points = []
+        while True:
+            heating = indoor < target(at) - 1e-6
+            points.append(SimpleNamespace(at=at, indoor_temperature=indoor,
+                                          target_temperature=target(at), demand=float(heating)))
+            if at >= end:
+                return SimpleNamespace(points=tuple(points), confidence=0.9)
+            step = min(timedelta(minutes=step_minutes), end - at)
+            change = self.warming if heating else -self.cooling
+            indoor += change * step.total_seconds() / 3600
+            at += step
+
+
+def times(week=WEEK, night=("23:00", "06:00")):
+    return HeatingTimes.from_settings(week, *night)
+
+
+def plan(now, indoor, house=None, week=WEEK, night=("23:00", "06:00"), **kwargs):
+    return plan_smart_schedule(now, indoor, lambda _: 5.0, house or SimpleHouse(), times(week, night),
+                               hours=kwargs.pop("hours", 24), **kwargs)
+
+
+def test_unset_week_uses_the_default_times_and_an_empty_day_stays_empty() -> None:
+    defaults = full_week({})
+    assert defaults["monday"] == [{"start": "07:00", "end": "09:00"}, {"start": "17:00", "end": "22:00"}]
+    assert defaults["sunday"] == [{"start": "08:00", "end": "11:00"}, {"start": "16:00", "end": "22:30"}]
+    changed = full_week({"monday": []})
+    assert changed["monday"] == []
+    assert changed["tuesday"] == defaults["tuesday"]
+
+
+def test_comfort_time_can_cross_midnight_and_the_end_of_the_week() -> None:
     schedule = parse_weekly_schedule({"sunday": [{"start": "22:30", "end": "06:15"}]})
-    zone = ZoneInfo("Europe/London")
-    assert is_comfort_window(datetime(2026, 10, 25, 23, 0, tzinfo=zone), schedule)
-    assert is_comfort_window(datetime(2026, 10, 26, 6, 14, tzinfo=zone), schedule)
-    assert not is_comfort_window(datetime(2026, 10, 26, 6, 15, tzinfo=zone), schedule)
+    assert is_comfort_window(datetime(2026, 10, 25, 23, 0, tzinfo=LONDON), schedule)
+    assert is_comfort_window(datetime(2026, 10, 26, 6, 14, tzinfo=LONDON), schedule)
+    assert not is_comfort_window(datetime(2026, 10, 26, 6, 15, tzinfo=LONDON), schedule)
 
 
-def test_schedule_uses_wall_clock_through_dst_transition() -> None:
+def test_comfort_times_follow_the_clock_on_the_wall_when_it_changes() -> None:
     schedule = parse_weekly_schedule({"sunday": [{"start": "01:00", "end": "02:30"}]})
-    zone = ZoneInfo("Europe/London")
     # Both occurrences of 01:30 during the autumn fold remain inside the window.
-    first = datetime(2026, 10, 25, 1, 30, tzinfo=zone, fold=0)
-    second = datetime(2026, 10, 25, 1, 30, tzinfo=zone, fold=1)
-    assert is_comfort_window(first, schedule)
-    assert is_comfort_window(second, schedule)
+    for fold in (0, 1):
+        assert is_comfort_window(datetime(2026, 10, 25, 1, 30, tzinfo=LONDON, fold=fold), schedule)
 
 
-@pytest.mark.parametrize("value", [None, [], {"monday": "08:00"}, {"monday": [{"start": "08:00", "end": "08:00"}]}])
+@pytest.mark.parametrize("value", [None, [], {"monday": "08:00"},
+                                   {"monday": [{"start": "08:00", "end": "08:00"}]}])
 def test_rejects_malformed_schedule(value) -> None:
     with pytest.raises(ValueError):
         parse_weekly_schedule(value)
 
 
-def test_plan_is_bounded_and_marks_untrained_model_provisional() -> None:
-    now = datetime(2026, 10, 20, 5, 30, tzinfo=ZoneInfo("Europe/London"))
-    model = ThermalForecaster()
-    plan = plan_smart_schedule(
-        now, 18.0, lambda _: 7.0, model,
-        {"monday": [{"start": "07:00", "end": "09:00"}],
-         "tuesday": [{"start": "07:00", "end": "09:00"}]},
-        occupied_at=lambda at: at.hour >= 7 and at.hour < 9,
-        arrival_at=datetime(2026, 10, 20, 7, 0, tzinfo=now.tzinfo),
-    )
-    assert 0 <= plan.daytime_drop <= 2
-    assert plan.daytime_drop * 2 == int(plan.daytime_drop * 2)
-    assert plan.recovery_lead_minutes in {0, 30, 60, 120, 240}
-    assert plan.hours >= 24
-    assert plan.provisional
-    assert plan.daily_drops
-    # The prior thermal model cannot necessarily recover this quickly; the
-    # preview must report the predicted comfort shortfall honestly.
-    assert not plan.feasible
-    assert plan.points
-    assert plan.total_demand_hours >= 0
-    assert plan.target_at(now) >= 16
-    assert plan.target_at(datetime(2026, 10, 20, 7, 30, tzinfo=now.tzinfo)) == 20
-    assert plan.target_at(
-        datetime(2026, 10, 20, 7, 0, tzinfo=now.tzinfo)
-        - timedelta(minutes=plan.recovery_lead_minutes)
-    ) == 20
+def test_each_time_of_day_belongs_to_comfort_night_or_daytime() -> None:
+    week = times()
+    for hour, minute, expected in (
+        (5, 59, "night"), (6, 0, "daytime"), (7, 0, "comfort"), (8, 59, "comfort"),
+        (9, 0, "daytime"), (17, 0, "comfort"), (22, 0, "daytime"), (23, 0, "night"),
+    ):
+        assert week.period(MIDNIGHT.replace(hour=hour, minute=minute)) == expected
+    # Comfort wins where it overlaps the night.
+    late = times({"tuesday": [{"start": "22:00", "end": "24:00"}]})
+    assert late.period(MIDNIGHT.replace(hour=23, minute=30)) == "comfort"
 
 
-def test_away_plan_uses_eco_target_and_arrival_is_timezone_validated() -> None:
-    now = datetime(2026, 10, 20, 12, 0, tzinfo=ZoneInfo("Europe/London"))
-    model = ThermalForecaster()
-    plan = plan_smart_schedule(now, 19, lambda _: 10, model, {}, occupied_at=lambda _: False)
-    assert plan.target_at(now) == 16
+def test_heating_starts_as_late_as_it_can_and_still_be_warm_on_time() -> None:
+    now = MIDNIGHT.replace(hour=4)
+    result = plan(now, 17.5, night=("23:00", "07:00"))
+    morning = result.warm_ups[0]
+    assert (morning.ready_by.hour, morning.ready_by.minute) == (7, 0)
+    # Cooling to 16.75°C by 05:30 leaves exactly enough time at 2°C an hour.
+    assert 85 <= morning.minutes <= 95
+    assert result.target_at(morning.start - timedelta(minutes=5)) == 16
+    assert result.target_at(morning.start) == 20
+    ready = next(point for point in result.points if point.at == morning.ready_by)
+    assert ready.indoor_temperature >= 19.5
+    assert result.feasible
+    assert not result.provisional
+
+
+def test_a_warm_house_needs_no_early_start() -> None:
+    result = plan(MIDNIGHT.replace(hour=6, minute=30), 20.5, SimpleHouse(cooling=0.1))
+    assert all(item.ready_by.hour != 7 or item.ready_by.day != 20 for item in result.warm_ups)
+
+
+def test_each_period_gets_its_own_warm_up() -> None:
+    result = plan(MIDNIGHT.replace(hour=5), 19.0)
+    ready = {(item.ready_by.day, item.ready_by.hour): item.minutes for item in result.warm_ups}
+    assert set(ready) == {(20, 7), (20, 17)}
+    # Eight hours idle at 18°C needs only an hour; a cooler morning needs more.
+    assert 30 <= ready[(20, 17)] <= 65
+
+
+def test_impossible_deadline_is_attempted_and_reported() -> None:
+    now = MIDNIGHT.replace(hour=6, minute=30)
+    result = plan(now, 16.2, night=("23:00", "07:00"))
+    assert result.warm_ups[0].minutes >= 25
+    assert not result.feasible
+    assert result.shortfall_kind == "comfort"
+    assert 2 < result.comfort_shortfall_c < 3.5
+
+
+def test_a_house_that_cannot_get_warm_does_not_heat_for_hours_for_nothing() -> None:
+    """Heating that has reached its limit gains nothing from starting earlier."""
+
+    class WeakBoiler(SimpleHouse):
+        def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
+            result = super().forecast(start, indoor, outside,
+                                      lambda at: min(target(at), 18.5), hours=hours,
+                                      step_minutes=step_minutes)
+            return result
+
+    result = plan(MIDNIGHT.replace(hour=1), 16.0, WeakBoiler())
+    assert 45 <= result.warm_ups[0].minutes <= 90
+    assert not result.feasible
+
+
+def test_a_warm_up_under_way_is_not_abandoned_when_the_forecast_improves() -> None:
+    now = MIDNIGHT.replace(hour=6)
+    ready = MIDNIGHT.replace(hour=7)
+    assert plan(now, 19.6, SimpleHouse(cooling=0.0)).target_at(now) == 18
+    under_way = plan(now, 19.6, SimpleHouse(cooling=0.0), warming_for=ready)
+    assert under_way.target_at(now) == 20
+    assert under_way.warm_ups[0].ready_by == ready
+
+
+def test_an_empty_house_stays_at_the_away_temperature_until_someone_is_due() -> None:
+    now = MIDNIGHT.replace(hour=12)
+    away = plan(now, 15.0, occupied_at=lambda _: False)
+    assert away.warm_ups == ()
+    assert {away.target_at(now + timedelta(hours=hour)) for hour in range(24)} == {14}
+    # A cold empty house is what was asked for, not a problem.
+    assert away.feasible and away.shortfall_kind is None
+
+    home_at = now + timedelta(hours=3)
+    coming = plan(now, 15.0, occupied_at=lambda _: False, arrival_at=home_at)
+    assert coming.warm_ups[0].ready_by == home_at
+    assert coming.target_at(home_at + timedelta(minutes=30)) == 20
+    assert coming.target_at(home_at + timedelta(hours=1)) == 18
+
+
+@pytest.mark.parametrize(("night", "kind", "shortfall"), [
+    (("00:00", "23:59"), "night", 2), (("23:00", "06:00"), "daytime", 4)])
+def test_shortfall_says_which_temperature_is_missed_most(night, kind, shortfall) -> None:
+    now = MIDNIGHT.replace(hour=1)
+    result = plan(now, 14.0, SimpleHouse(warming=0.0, cooling=0.0), week={"sunday": []}, night=night)
+    assert not result.feasible
+    assert result.comfort_shortfall_c == shortfall
+    assert result.shortfall_kind == kind
+    assert result.shortfall_at.tzinfo is now.tzinfo
+
+
+def test_warm_up_is_measured_in_real_minutes_across_a_clock_change() -> None:
+    # On 29 March 2026 London goes from 01:00 straight to 02:00.
+    now = datetime(2026, 3, 29, 0, 0, tzinfo=LONDON)
+    result = plan(now, 16.0, week={"sunday": [{"start": "03:00", "end": "05:00"}]})
+    warm_up = result.warm_ups[0]
+    assert (warm_up.ready_by.hour, warm_up.ready_by.minute) == (3, 0)
+    real = warm_up.ready_by.astimezone(timezone.utc) - warm_up.start.astimezone(timezone.utc)
+    assert timedelta(minutes=95) <= real <= timedelta(minutes=120)
+
+
+def test_targets_follow_the_thermostats_own_steps() -> None:
+    result = plan(MIDNIGHT.replace(hour=12), 19.0, comfort_temperature=20.3,
+                  target_transform=lambda value: round(value * 2) / 2)
+    assert result.target_at(MIDNIGHT.replace(hour=18)) == 20.5
+
+
+def test_an_untrained_model_gives_a_provisional_plan() -> None:
+    result = plan_smart_schedule(MIDNIGHT.replace(hour=5, minute=30), 18.0, lambda _: 7.0,
+                                 ThermalForecaster(), times())
+    assert result.provisional
+    assert result.points
+    assert result.total_demand_hours >= 0
+
+
+def test_a_period_starting_between_five_minute_marks_starts_on_its_own_minute() -> None:
+    result = plan(MIDNIGHT.replace(hour=5, minute=2), 16.0,
+                  week={"tuesday": [{"start": "07:13", "end": "09:00"}]})
+    assert (result.warm_ups[0].ready_by.hour, result.warm_ups[0].ready_by.minute) == (7, 13)
+
+
+def test_bad_inputs_are_refused() -> None:
+    now = MIDNIGHT
     with pytest.raises(ValueError, match="arrival_at"):
-        plan_smart_schedule(now, 19, lambda _: 10, model, {}, arrival_at=datetime(2026, 10, 20, 13))
-
-
-def test_unreachable_comfort_deadline_is_reported_as_infeasible() -> None:
-    now = datetime(2026, 10, 20, 6, 30, tzinfo=ZoneInfo("Europe/London"))
-    plan = plan_smart_schedule(
-        now, 10, lambda _: 5, ThermalForecaster(), {},
-        comfort_at=lambda at: now <= at < now.replace(hour=7, minute=0),
-        occupied_at=lambda _: True,
-        hours=24,
-    )
-    assert not plan.feasible
-    assert plan.provisional
-    assert plan.comfort_shortfall_c > 0
-
-
-def test_initial_miss_does_not_hide_improvement_at_next_comfort_deadline() -> None:
-    now = datetime(2026, 11, 27, 6, 30, tzinfo=ZoneInfo("Europe/London"))
-    plan = plan_smart_schedule(
-        now, 17.5, lambda _: 6, ThermalForecaster(),
-        {"friday": [{"start": "06:00", "end": "08:00"},
-                    {"start": "12:00", "end": "14:00"}]},
-        hours=24,
-    )
-
-    # The morning deadline has already been missed. Full recovery is still
-    # attempted before noon even though the measured 2.5°C miss is unchanged.
-    assert not plan.feasible
-    assert plan.comfort_shortfall_c == 2.5
-    assert plan.shortfall_kind == "comfort"
-    assert plan.shortfall_at == now
-    noon = now.replace(hour=12, minute=0)
-    assert plan.target_at(noon - timedelta(minutes=30)) == 20
-    assert next(point for point in plan.points if point.at == noon).indoor_temperature > 19
-
-
-@pytest.mark.parametrize(
-    ("hour", "expected_kind", "expected_shortfall"),
-    [(1, "night", 2), (12, "daytime", 4)],
-)
-def test_shortfall_identifies_worst_occupied_floor(hour, expected_kind, expected_shortfall) -> None:
-    class ConstantForecaster:
-        def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
-            points = tuple(
-                SimpleNamespace(
-                    at=start + timedelta(minutes=minute), indoor_temperature=14, demand=0,
-                )
-                for minute in (0, 5)
-            )
-            return SimpleNamespace(points=points, confidence=0.8)
-
-    now = datetime(2026, 10, 20, hour, tzinfo=ZoneInfo("Europe/London"))
-    plan = plan_smart_schedule(now, 14, lambda _: 6, ConstantForecaster(), {}, hours=24)
-    assert not plan.feasible
-    assert plan.comfort_shortfall_c == expected_shortfall
-    assert plan.shortfall_kind == expected_kind
-    assert plan.shortfall_at == now  # The first of two equally cold points.
-    assert plan.shortfall_at.tzinfo is now.tzinfo
-
-
-def test_coordinate_search_selects_different_drops_for_separate_gaps() -> None:
-    class GapPreferenceForecaster:
-        sample_count = 100
-        lag_learned = True
-        demand_model_learned = True
-        calls = 0
-
-        def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
-            self.calls += 1
-            points = []
-            utc_start = start.astimezone(ZoneInfo("UTC"))
-            for index in range(int(hours * 12) + 1):
-                at = utc_start + timedelta(minutes=index * 5)
-                local = at.astimezone(start.tzinfo)
-                setpoint = target(at)
-                if 7 <= local.hour < 8:
-                    demand = abs(setpoint - 20) / 10
-                elif 9 <= local.hour < 12:
-                    demand = abs(setpoint - 18) / 10
-                else:
-                    demand = 0
-                points.append(SimpleNamespace(at=at, indoor_temperature=20, demand=demand))
-            return SimpleNamespace(points=tuple(points), confidence=0.9)
-
-    now = datetime(2026, 10, 19, 6, 0, tzinfo=ZoneInfo("Europe/London"))
-    model = GapPreferenceForecaster()
-    plan = plan_smart_schedule(
-        now, 20, lambda _: 8, model,
-        {"monday": [{"start": "08:00", "end": "09:00"},
-                    {"start": "12:00", "end": "13:00"}]},
-        occupied_at=lambda _: True,
-        hours=24,
-    )
-    drops = {(gap.start.hour, gap.end.hour): gap.drop for gap in plan.gap_drops}
-    assert drops[(7, 8)] == 0
-    assert drops[(9, 12)] == 2
-    assert model.calls <= 100
-
-
-def test_real_thermal_model_selects_preheat_and_reports_confidence_and_shortfall() -> None:
-    model = ThermalForecaster()
-    training_start = datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC"))
-    indoor, response = 19.0, 0.0
-    for index in range(1440):
-        at = training_start + timedelta(minutes=3 * index)
-        outside = 5.0 + 2.0 * sin(index / 75)
-        target = 21.0 if (index // 40) % 2 == 0 else 16.0
-        demand = min(0.65, max(0.0, 0.55 * (target - indoor)))
-        model.observe(at, indoor + 0.008 * sin(index * 1.7), outside, demand,
-                      target_temperature=target)
-        decay = exp(-3 / 20)
-        mean_response = demand + (response - demand) * 20 / 3 * (1 - decay)
-        response = demand + (response - demand) * decay
-        indoor += (2.4 * mean_response - 0.075 * (indoor - outside)) * 3 / 60
-
-    now = training_start + timedelta(hours=72)
-    comfort_windows = (
-        (now + timedelta(hours=8), now + timedelta(hours=10)),
-        (now + timedelta(hours=18), now + timedelta(hours=21)),
-        (now + timedelta(hours=32), now + timedelta(hours=34)),
-    )
-
-    def comfort_at(at):
-        return any(start <= at < end for start, end in comfort_windows)
-
-    def outside_at(at):
-        elapsed_minutes = (at - now).total_seconds() / 60
-        return 5.0 + 2.0 * sin(elapsed_minutes / 75)
-
-    plan = plan_smart_schedule(now, indoor, outside_at, model, {},
-                               comfort_at=comfort_at, occupied_at=lambda _: True,
-                               hours=36)
-    assert plan.recovery_lead_minutes >= 240
-    assert plan.target_at(now) == 20
-    assert isinstance(plan.confidence, float)
-    assert plan.confidence == model.confidence
-    assert model.lag_learned and model.demand_model_learned
-    assert not plan.feasible
-    assert plan.provisional
-    assert plan.comfort_shortfall_c > 0
-
-    no_recovery = model.forecast(
-        now, indoor, outside_at,
-        lambda at: 20 if comfort_at(at) else 16 if 23 <= at.hour or at.hour < 7 else 18,
-        hours=36,
-    )
-    first_start, first_end = comfort_windows[0]
-    planned_min = min(p.indoor_temperature for p in plan.points if first_start <= p.at < first_end)
-    passive_min = min(p.indoor_temperature for p in no_recovery.points if first_start <= p.at < first_end)
-    assert planned_min > passive_min
-
-    terminal = plan.points[-1]
-    if terminal.indoor_temperature < plan.target_at(terminal.at) - 0.25:
-        assert not plan.feasible
-
-
-def test_away_house_is_not_marked_infeasible_for_missing_occupied_floors() -> None:
-    class ColdForecaster:
-        def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
-            first = start.astimezone(ZoneInfo("UTC"))
-            points = tuple(
-                SimpleNamespace(
-                    at=first + timedelta(minutes=index * 5),
-                    indoor_temperature=14.0,
-                    demand=0.0,
-                )
-                for index in range(int(hours * 12) + 1)
-            )
-            return SimpleNamespace(points=points, confidence=0.8)
-
-    now = datetime(2026, 10, 20, 1, 0, tzinfo=ZoneInfo("Europe/London"))
-    plan = plan_smart_schedule(now, 14, lambda _: 5, ColdForecaster(), {},
-                               occupied_at=lambda _: False, hours=24)
-    assert plan.target_at(now) == 16
-    assert plan.feasible
-    assert plan.comfort_shortfall_c == 0
-    assert plan.shortfall_kind is None
-    assert plan.shortfall_at is None
-
-
-def test_common_terminal_cost_prevents_deferred_cold_recovery_and_keeps_demands_separate() -> None:
-    class SameDemandForecaster:
-        heat_gain_c_per_hour = 2.0
-        seen_targets = set()
-        terminal_temperatures = set()
-
-        def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
-            first = start.astimezone(ZoneInfo("UTC"))
-            points = []
-            for index in range(int(hours * 12) + 1):
-                at = first + timedelta(minutes=index * 5)
-                setpoint = target(at)
-                self.seen_targets.add(round(setpoint, 2))
-                points.append(SimpleNamespace(at=at, indoor_temperature=setpoint, demand=0.0))
-            self.terminal_temperatures.add(round(points[-1].indoor_temperature, 2))
-            return SimpleNamespace(points=tuple(points), confidence=0.9)
-
-    now = datetime(2026, 10, 20, 10, 0, tzinfo=ZoneInfo("Europe/London"))
-    model = SameDemandForecaster()
-    plan = plan_smart_schedule(
-        now, 20, lambda _: 10, model, {},
-        comfort_at=lambda at: now + timedelta(hours=1) <= at < now + timedelta(hours=2),
-        occupied_at=lambda _: True,
-        daytime_drop=1.8,
-        hours=24,
-    )
-    assert plan.total_demand_hours == 0
-    assert plan.objective_demand_hours == plan.total_demand_hours + plan.terminal_recovery_cost_hours
-    assert plan.terminal_recovery_cost_hours == 0
-    assert plan.points[-1].indoor_temperature == 20
-    assert 18.2 in model.terminal_temperatures  # The configured 1.8°C endpoint is searched.
-
-    # A colder candidate has exactly the same simulated demand but incurs the
-    # common-reference recovery cost, so it cannot win by pushing heat beyond
-    # the forecast horizon.
-    assert 0.9 > plan.objective_demand_hours  # (20°C - 18.2°C) / 2°C per hour.
+        plan(now, 19, arrival_at=datetime(2026, 1, 20, 13))
+    with pytest.raises(ValueError, match="now must"):
+        plan(datetime(2026, 1, 20), 19)
+    with pytest.raises(ValueError, match="comfort_temperature"):
+        plan(now, 19, comfort_temperature=float("nan"))
+    with pytest.raises(ValueError, match="hours"):
+        plan(now, 19, hours=12)

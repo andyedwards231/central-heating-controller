@@ -16,7 +16,6 @@ from custom_components.central_heating_controller.const import (
 )
 from custom_components.central_heating_controller.forecast_accuracy import ForecastAccuracyTracker
 from custom_components.central_heating_controller.forecasting import ThermalForecaster
-from custom_components.central_heating_controller.forecasting import ForecastPoint
 from custom_components.central_heating_controller.models import PersistentState
 from custom_components.central_heating_controller.storage import ControllerStore
 from tests.test_coordinator import NOW, _set_baseline_states, _setup_coordinator
@@ -144,11 +143,11 @@ async def test_stale_or_missing_required_input_uses_fallback(hass, environment, 
     climate = hass.states.get("climate.hallway")
     outside = hass.states.get("sensor.outdoor_temperature")
     if stale_input == "climate":
-        climate.last_reported = NOW - timedelta(minutes=31)
+        climate.last_reported = NOW - timedelta(hours=25)
     elif stale_input == "outdoor":
-        outside.last_reported = NOW - timedelta(hours=2, seconds=1)
+        outside.last_reported = NOW - timedelta(hours=12, seconds=1)
     elif stale_input == "demand":
-        hass.states.get("sensor.demand").last_reported = NOW - timedelta(minutes=31)
+        hass.states.get("sensor.demand").last_reported = NOW - timedelta(hours=25)
     elif stale_input == "missing_indoor":
         hass.states.async_set("climate.hallway", "heat", {
             key: value for key, value in climate.attributes.items() if key != "current_temperature"
@@ -185,11 +184,10 @@ async def test_learning_and_legacy_persistence_survive_setup_copy_and_storage_ro
     sources = ["climate.hallway", "sensor.outdoor_temperature", "sensor.demand"]
     rows = model.to_dict()
     accuracy_tracker = ForecastAccuracyTracker()
-    issue_time = NOW - timedelta(hours=2)
-    assert accuracy_tracker.issue(issue_time, (ForecastPoint(
-        issue_time + timedelta(hours=1), 18.0, 10.0, 20.0, True,
-    ),))
-    assert accuracy_tracker.observe(issue_time + timedelta(hours=1), 18.2)
+    for minute in range(0, 61, 5):
+        accuracy_tracker.observe(NOW - timedelta(hours=2) + timedelta(minutes=minute),
+                                 18.0, 10.0, 20.0, model)
+    assert accuracy_tracker.metrics()["1h"]["count"] == 1
     accuracy = accuracy_tracker.to_dict()
     cost = {"version": 1, "observations": [{"at": NOW.isoformat(), "demand": 0.5}], "samples": []}
     state = PersistentState(

@@ -100,6 +100,7 @@ class ControllerStore:
 
         auto_mode = raw.get("auto_mode")
         blast_until = _utc_datetime(raw.get("blast_until"))
+        blast_target = _finite_float(raw.get("blast_target"))
         manual_target = _finite_float(raw.get("manual_override_target"))
         fingerprint = _fingerprint(raw.get("manual_override_fingerprint"))
 
@@ -126,12 +127,15 @@ class ControllerStore:
 
         return PersistentState(
             auto_mode=auto_mode if isinstance(auto_mode, bool) else True,
-            smart_control_enabled=raw.get("smart_control_enabled") is True,
+            # A new key: before version 2 "off" was only ever the starting value.
+            smart_control_enabled=raw.get("early_start") is not False,
+            smart_control_proven=raw.get("early_start_proven") is True,
             forced_away=raw.get("forced_away") is True,
             away_seen_absent=[v for v in raw.get("away_seen_absent", []) if isinstance(v, str)]
                 if isinstance(raw.get("away_seen_absent"), list) else [],
             away_selected_at=_utc_datetime(raw.get("away_selected_at")),
             blast_until=blast_until,
+            blast_target=blast_target,
             manual_override_target=manual_target,
             manual_override_fingerprint=fingerprint,
             learned_rate=rate if learned_consistent else None,
@@ -139,6 +143,8 @@ class ControllerStore:
             thermal_model=raw.get("thermal_model", {}),
             forecast_accuracy=raw.get("forecast_accuracy", {}),
             heating_cost=_json_mapping(raw.get("heating_cost", {})),
+            history=_json_mapping(raw.get("history", {})),
+            learning_since=_utc_datetime(raw.get("learning_since")),
         )
 
     async def async_save(self, state: PersistentState) -> None:
@@ -146,7 +152,8 @@ class ControllerStore:
         await self._store.async_save(
             {
                 "auto_mode": state.auto_mode,
-                "smart_control_enabled": state.smart_control_enabled,
+                "early_start": state.smart_control_enabled,
+                "early_start_proven": state.smart_control_proven,
                 "forced_away": state.forced_away,
                 "away_seen_absent": state.away_seen_absent,
                 "away_selected_at": state.away_selected_at.isoformat() if state.away_selected_at else None,
@@ -155,6 +162,7 @@ class ControllerStore:
                     if state.blast_until is not None
                     else None
                 ),
+                "blast_target": state.blast_target,
                 "manual_override_target": state.manual_override_target,
                 "manual_override_fingerprint": (
                     list(state.manual_override_fingerprint)
@@ -166,5 +174,7 @@ class ControllerStore:
                 "thermal_model": state.thermal_model,
                 "forecast_accuracy": state.forecast_accuracy,
                 "heating_cost": _json_mapping(state.heating_cost),
+                "history": _json_mapping(state.history),
+                "learning_since": state.learning_since.isoformat() if state.learning_since else None,
             }
         )

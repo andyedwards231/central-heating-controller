@@ -22,7 +22,6 @@ from custom_components.central_heating_controller.const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     DOMAIN,
 )
 from custom_components.central_heating_controller.coordinator import ControllerCoordinator
@@ -71,7 +70,6 @@ async def test_config_entry_diagnostics_are_useful_and_explicitly_redacted(
             CONF_CLIMATE: "climate.secret_thermostat",
             CONF_PERSONS: ["person.private_person"],
             CONF_HOME_ZONE: "zone.private_home",
-            CONF_SCHEDULE: "schedule.private_schedule",
             CONF_DESTINATION: "sensor.private_vehicle_destination",
             CONF_ARRIVAL_TIME: "sensor.private_vehicle_eta",
         },
@@ -125,7 +123,6 @@ async def test_config_entry_diagnostics_are_useful_and_explicitly_redacted(
         CONF_CLIMATE: REDACTED,
         CONF_PERSONS: REDACTED,
         CONF_HOME_ZONE: REDACTED,
-        CONF_SCHEDULE: REDACTED,
         CONF_DESTINATION: REDACTED,
         CONF_ARRIVAL_TIME: REDACTED,
     }
@@ -152,7 +149,6 @@ async def test_config_entry_diagnostics_are_useful_and_explicitly_redacted(
         CONF_CLIMATE: True,
         CONF_PERSONS: True,
         CONF_HOME_ZONE: True,
-        CONF_SCHEDULE: True,
         CONF_DESTINATION: True,
         CONF_ARRIVAL_TIME: True,
     }

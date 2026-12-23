@@ -1,12 +1,13 @@
 [project]
 name = "central-heating-controller"
-version = "1.9.1"
+version = "2.0.0"
 description = "Home Assistant central heating controller integration"
 requires-python = ">=3.14.2"
 dependencies = []
 
 [dependency-groups]
 dev = [
+    "home-assistant-frontend==20260826.7",
     "pytest==9.0.3",
     "pytest-asyncio==1.4.0",
     "pytest-homeassistant-custom-component==0.13.366",

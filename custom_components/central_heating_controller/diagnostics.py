@@ -19,7 +19,6 @@ from .const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     CONF_WEATHER,
     CONF_OUTDOOR_TEMP,
     CONF_HEATING_ACTIVITY,
@@ -30,7 +29,6 @@ _ENTITY_KEYS = (
     CONF_CLIMATE,
     CONF_PERSONS,
     CONF_HOME_ZONE,
-    CONF_SCHEDULE,
     CONF_WEATHER,
     CONF_OUTDOOR_TEMP,
     CONF_HEATING_ACTIVITY,
@@ -100,12 +98,23 @@ async def async_get_config_entry_diagnostics(
                 "learned_rate": coordinator.persistent_state.learned_rate,
             },
         },
+        "learning": {
+            "early_start": coordinator.persistent_state.smart_control_enabled,
+            "proven": coordinator.persistent_state.smart_control_proven,
+            "thermostat_step_c": coordinator.thermal_model.resolution,
+            "heat_gain_c_per_hour": coordinator.thermal_model.heat_gain_c_per_hour,
+            "heat_loss_per_hour": coordinator.thermal_model.heat_loss_per_hour,
+            "response_minutes": coordinator.thermal_model.lag_minutes,
+            "checks": [
+                {key: check.get(key) for key in ("key", "passed", "detail")}
+                for check in (state.smart_readiness.get("checks", []) if state is not None else [])
+            ],
+        },
         "entity_availability": {
             CONF_CLIMATE: _available(hass.states.get(config[CONF_CLIMATE])),
             CONF_PERSONS: bool(people)
             and all(_available(hass.states.get(entity_id)) for entity_id in people),
             CONF_HOME_ZONE: _available(hass.states.get(config[CONF_HOME_ZONE])),
-            CONF_SCHEDULE: _available(hass.states.get(config[CONF_SCHEDULE])),
             CONF_DESTINATION: _available(hass.states.get(config[CONF_DESTINATION])),
             CONF_ARRIVAL_TIME: (
                 _available(hass.states.get(arrival_entity)) if arrival_entity else None

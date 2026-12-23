@@ -36,13 +36,10 @@ from custom_components.central_heating_controller.const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
-    CONF_SMART_SCHEDULE_ENABLED,
     CONF_SMART_COMFORT_SCHEDULE,
     CONF_SMART_NIGHT_START,
     CONF_SMART_NIGHT_END,
     CONF_SMART_NIGHT_TEMPERATURE,
-    CONF_SMART_DAYTIME_DROP,
     DOMAIN,
 )
 
@@ -51,7 +48,6 @@ OTHER_CLIMATE = "climate.upstairs"
 PERSON = "person.andy"
 OTHER_PERSON = "person.alex"
 HOME_ZONE = "zone.home"
-SCHEDULE = "schedule.heating"
 DESTINATION = "input_text.destination"
 ARRIVAL_TIME = "sensor.arrival_time"
 
@@ -59,7 +55,6 @@ BASE_INPUT = {
     CONF_CLIMATE: CLIMATE,
     CONF_PERSONS: [PERSON, OTHER_PERSON],
     CONF_HOME_ZONE: HOME_ZONE,
-    CONF_SCHEDULE: SCHEDULE,
     CONF_DESTINATION: DESTINATION,
     CONF_ARRIVAL_TIME: ARRIVAL_TIME,
     "weather_entity": None,
@@ -78,13 +73,12 @@ SETTINGS_INPUT = {
     CONF_FALLBACK_MINUTES: 60,
     CONF_MAX_WARMUP_MINUTES: 180,
     CONF_DESTINATION_HOME_VALUE: "Home",
-    CONF_SMART_SCHEDULE_ENABLED: False,
-    CONF_SMART_COMFORT_SCHEDULE: "{}",
     CONF_SMART_NIGHT_START: "23:00",
     CONF_SMART_NIGHT_END: "07:00",
     CONF_SMART_NIGHT_TEMPERATURE: 16.0,
-    CONF_SMART_DAYTIME_DROP: 2.0,
 }
+# The comfort times are set on the Heating screen, not in this form.
+STORED_SETTINGS = SETTINGS_INPUT | {CONF_SMART_COMFORT_SCHEDULE: "{}"}
 
 
 def _set_required_states(
@@ -108,7 +102,6 @@ def _set_required_states(
     hass.states.async_set(PERSON, "home")
     hass.states.async_set(OTHER_PERSON, "not_home")
     hass.states.async_set(HOME_ZONE, "2")
-    hass.states.async_set(SCHEDULE, "on")
     hass.states.async_set(DESTINATION, "Office")
     hass.states.async_set(ARRIVAL_TIME, "2026-06-28T18:00:00+01:00")
 
@@ -161,7 +154,7 @@ async def test_user_and_settings_create_entry(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Central Heating Controller"
     assert result["data"] == BASE_INPUT
-    assert result["options"] == SETTINGS_INPUT
+    assert result["options"] == STORED_SETTINGS
     assert result["result"].unique_id == CLIMATE
 
 
@@ -173,12 +166,10 @@ async def test_smart_settings_default_when_omitted(hass: HomeAssistant) -> None:
     base_settings = {key: value for key, value in SETTINGS_INPUT.items() if not key.startswith("smart_")}
     result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input=base_settings)
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["options"][CONF_SMART_SCHEDULE_ENABLED] is True
     assert result["options"][CONF_SMART_COMFORT_SCHEDULE] == "{}"
     assert result["options"][CONF_SMART_NIGHT_START] == "23:00"
     assert result["options"][CONF_SMART_NIGHT_END] == "07:00"
     assert result["options"][CONF_SMART_NIGHT_TEMPERATURE] == 16.0
-    assert result["options"][CONF_SMART_DAYTIME_DROP] == 2.0
 
 
 @pytest.mark.asyncio
@@ -212,7 +203,6 @@ async def test_user_schema_uses_constrained_entity_selectors(
         CONF_CLIMATE,
         CONF_PERSONS,
         CONF_HOME_ZONE,
-        CONF_SCHEDULE,
         CONF_DESTINATION,
         CONF_ARRIVAL_TIME,
     ):
@@ -222,7 +212,6 @@ async def test_user_schema_uses_constrained_entity_selectors(
     assert fields[CONF_PERSONS][1].config["domain"] == ["person"]
     assert fields[CONF_PERSONS][1].config["multiple"] is True
     assert fields[CONF_HOME_ZONE][1].config["domain"] == ["zone"]
-    assert fields[CONF_SCHEDULE][1].config["domain"] == ["schedule"]
     assert "domain" not in fields[CONF_DESTINATION][1].config
     assert "domain" not in fields[CONF_ARRIVAL_TIME][1].config
     assert isinstance(fields[CONF_ARRIVAL_TIME][0], vol.Optional)
@@ -240,7 +229,6 @@ async def test_user_schema_uses_constrained_entity_selectors(
         (CLIMATE, CONF_CLIMATE),
         (PERSON, CONF_PERSONS),
         (HOME_ZONE, CONF_HOME_ZONE),
-        (SCHEDULE, CONF_SCHEDULE),
         (DESTINATION, CONF_DESTINATION),
         (ARRIVAL_TIME, CONF_ARRIVAL_TIME),
     ],
@@ -421,7 +409,6 @@ async def test_smart_temperature_defaults_use_thermostat_unit(hass: HomeAssistan
     fields = _schema_fields(result)
     assert fields[CONF_SMART_NIGHT_TEMPERATURE][0].default() == 16.0
     assert fields[CONF_SMART_NIGHT_TEMPERATURE][1].config["unit_of_measurement"] == "°C"
-    assert fields[CONF_SMART_DAYTIME_DROP][0].default() == 2.0
     assert fields[CONF_HIGH_TEMP][0].default() == 20.0
     assert fields[CONF_LOW_TEMP][0].default() == 17.0
     assert fields[CONF_ECO_TEMP][0].default() == 14.0
@@ -501,12 +488,9 @@ async def test_non_heat_climate_uses_first_active_mode_default(
         ({CONF_MAX_WARMUP_MINUTES: 365}, CONF_MAX_WARMUP_MINUTES, "invalid_duration"),
         ({CONF_FALLBACK_MINUTES: 62}, CONF_FALLBACK_MINUTES, "invalid_duration"),
         ({CONF_MAX_WARMUP_MINUTES: False}, CONF_MAX_WARMUP_MINUTES, "invalid_number"),
-        ({CONF_SMART_COMFORT_SCHEDULE: "{bad"}, CONF_SMART_COMFORT_SCHEDULE, "invalid_comfort_schedule"),
-        ({CONF_SMART_COMFORT_SCHEDULE: '{"monday":[{"start":"18:00","end":"17:00"}]}'}, CONF_SMART_COMFORT_SCHEDULE, "invalid_comfort_schedule"),
         ({CONF_SMART_NIGHT_START: "25:00"}, CONF_SMART_NIGHT_START, "invalid_smart_time"),
         ({CONF_SMART_NIGHT_END: "23:00"}, CONF_SMART_NIGHT_END, "invalid_smart_time"),
         ({CONF_SMART_NIGHT_TEMPERATURE: 22}, CONF_SMART_NIGHT_TEMPERATURE, "smart_temperature_out_of_range"),
-        ({CONF_SMART_DAYTIME_DROP: 5.1}, CONF_SMART_DAYTIME_DROP, "invalid_daytime_drop"),
         (
             {CONF_FALLBACK_MINUTES: 185, CONF_MAX_WARMUP_MINUTES: 180},
             "base",
@@ -535,9 +519,10 @@ def _entry(*, options: dict | None = None, climate: str = CLIMATE) -> MockConfig
     base[CONF_CLIMATE] = climate
     return MockConfigEntry(
         domain=DOMAIN,
+        version=2,
         unique_id=climate,
         data=base,
-        options=options or dict(SETTINGS_INPUT),
+        options=options or dict(STORED_SETTINGS),
         title="Central Heating Controller",
     )
 
@@ -578,9 +563,9 @@ async def test_options_forms_are_prefilled_and_store_merged_values(
     )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["data"] == entity_input | settings_input
-    assert "reset_learning" not in result["data"]
-    assert entry.options == entity_input | settings_input
+    expected = entity_input | settings_input | {CONF_SMART_COMFORT_SCHEDULE: "{}"}
+    assert result["data"] == expected
+    assert entry.options == expected
     assert entry.unique_id == OTHER_CLIMATE
 
 
@@ -687,7 +672,7 @@ async def test_options_atomically_updates_unique_id_and_options(
 
     entry.add_update_listener(capture_update)
     entity_input = BASE_INPUT | {CONF_CLIMATE: OTHER_CLIMATE}
-    expected_options = entity_input | SETTINGS_INPUT
+    expected_options = entity_input | STORED_SETTINGS
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(

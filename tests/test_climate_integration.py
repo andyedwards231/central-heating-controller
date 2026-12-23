@@ -14,6 +14,7 @@ from homeassistant.setup import async_setup_component
 
 from custom_components.central_heating_controller.models import ControllerStatus, PersistentState
 from tests.test_entities import _entry, _set_states
+from tests.conftest import set_period
 
 
 class ReportingThermostat(ClimateEntity):
@@ -86,7 +87,8 @@ async def test_real_climate_services_with_delayed_reports_and_manual_override(ha
         assert coordinator.data.status is ControllerStatus.MANUAL_OVERRIDE
         assert coordinator.persistent_state.manual_override_target == 18.5
 
-        hass.states.async_set("schedule.heating", "on")
+        set_period(hass, "comfort")
+        await coordinator.async_refresh()
         await hass.async_block_till_done()
         assert coordinator.data.status is ControllerStatus.HIGH
         assert thermostat.commands[-1] == ("target", 20.0)

@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.0 — 2026-12-23
+
+A new **Heating** screen, for phones and laptops. It appears in the sidebar by
+itself, with no dashboard or card to install.
+
+- The next 24 hours: inside, outside and target temperatures with likely heating
+  shaded, as a chart or a list of times.
+- Gas cost and heating time so far, for the whole of today, and yesterday, plus
+  the last seven days.
+- Boost for 30 minutes, 1 hour or 2 hours at one degree warmer, in any mode.
+- Comfort times you drag, for each day of the week.
+- What has been learned and what is left.
+
+Comfort times now control the heating. **The Home Assistant schedule helper is no
+longer used.** Without comfort times of your own, default ones apply.
+
+Learning could get stuck for good in 1.x, and no longer does:
+
+- Going out, boosting or changing the thermostat by hand was counted as a wrong
+  forecast. Forecasts are now checked against what the thermostat was really asked
+  to do and the weather that really happened.
+- Thermostats and sensors that only report changes were treated as silent.
+- Up to ten days of recorded history are used after an upgrade.
+
+Early start now switches on by itself once learning is done, and can be turned off
+at any time.
+
+Also fixed: the status sensor could miss an update when the target changed twice
+in quick succession.
+
+Upgrading: settings, comfort times and gas learning are kept. Delete the old
+Heating dashboard. `set_smart_schedule` is replaced by `set_comfort_times`. The
+kiosk chart still works; its file is much smaller.
+
 ## 1.9.1 — 2026-11-27
 
 Normal starts and ends in the Home Assistant schedule now preserve time already

@@ -1,16 +1,17 @@
-"""Persistable scoring of issued temperature forecasts against later readings."""
+"""Persistable scoring of the house model against what really happened."""
 
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite, sqrt
 
-from .forecasting import ForecastPoint
+from .forecasting import ThermalForecaster
 
 _HORIZONS = {"1h": timedelta(hours=1), "6h": timedelta(hours=6), "24h": timedelta(hours=24)}
-_MATCH_TOLERANCE = timedelta(minutes=5)
-_MAX_PENDING = 100
+_LONGEST_GAP = timedelta(minutes=30)
+_MIN_WINDOWS = 24
 _SCORES_PER_HORIZON = 168
 
 
@@ -35,79 +36,88 @@ def _utc(value: object) -> datetime | None:
         return None
 
 
+@dataclass
+class _Simulation:
+    """A pretend house, started from the real one and left to run."""
+
+    started: datetime
+    temperature: float
+    response: float
+
+
 class ForecastAccuracyTracker:
-    """Track bounded forecast cohorts and score them when fresh readings arrive.
+    """Score how well the learned model predicts the real house.
+
+    Every hour a simulation starts from the real room temperature. It then runs
+    beside the house, following the thermostat setting and outdoor temperature
+    that were really in force, and is compared with the room after 1, 6 and 24
+    hours. Someone going out, a boost or a hand-turned dial changes both alike,
+    so only errors in what was learned about the house are counted.
 
     ``to_dict`` and ``from_dict`` expose a versioned JSON-compatible snapshot
     for the integration's persistent storage.
     """
 
     def __init__(self) -> None:
-        self._pending: list[tuple[str, datetime, float]] = []
-        # Store signed errors (actual minus predicted) with their observation time.
+        self._simulations: list[_Simulation] = []
+        # Signed errors (actual minus predicted) with their observation time.
         self._scores: dict[str, deque[tuple[datetime, float]]] = {
             key: deque(maxlen=_SCORES_PER_HORIZON) for key in _HORIZONS
         }
-        self._last_issue_hour: int | None = None
-        self._last_observation: datetime | None = None
+        self._last_start_hour: int | None = None
+        self._at: datetime | None = None
 
     @property
     def pending_count(self) -> int:
-        """Number of forecasts currently awaiting a matching observation."""
-        return len(self._pending)
+        """Number of simulations currently running."""
+        return len(self._simulations)
 
-    def issue(self, now: datetime, points: tuple[ForecastPoint, ...]) -> bool:
-        """Record up to three horizons once per clock hour; return if accepted."""
-        issued_at = _utc(now)
-        if issued_at is None or not isinstance(points, tuple):
-            return False
-        hour = int(issued_at.timestamp() // 3600)
-        if self._last_issue_hour is not None and hour <= self._last_issue_hour:
-            return False
-        candidates: list[tuple[str, datetime, float]] = []
-        for name, horizon in _HORIZONS.items():
-            desired = issued_at + horizon
-            best: tuple[float, datetime, float] | None = None
-            for point in points:
-                point_at = _utc(point.at) if isinstance(point, ForecastPoint) else None
-                temperature = _finite(point.indoor_temperature) if isinstance(point, ForecastPoint) else None
-                if point_at is None or temperature is None:
-                    continue
-                difference = abs((point_at - desired).total_seconds())
-                if difference <= _MATCH_TOLERANCE.total_seconds() and (best is None or difference < best[0]):
-                    best = (difference, point_at, temperature)
-            if best is not None:
-                candidates.append((name, best[1], best[2]))
-        self._last_issue_hour = hour
-        self._pending.extend(candidates)
-        if len(self._pending) > _MAX_PENDING:
-            del self._pending[: len(self._pending) - _MAX_PENDING]
-        return bool(candidates)
+    @property
+    def sample_count(self) -> int:
+        return sum(len(samples) for samples in self._scores.values())
 
-    def observe(self, now: datetime, current_c: float | None) -> bool:
-        """Score only due forecasts using the timestamp of the actual reading."""
-        observed_at = _utc(now)
-        if observed_at is None:
+    def simulated_since(self, started: datetime) -> float | None:
+        """Temperature now in the simulation begun within an hour of a time."""
+        for simulation in self._simulations:
+            if timedelta(0) <= simulation.started - started < timedelta(hours=1):
+                return simulation.temperature
+        return None
+
+    def observe(
+        self, now: datetime, indoor_c: float | None, outdoor_c: float | None,
+        target_c: float | None, model: ThermalForecaster,
+    ) -> bool:
+        """Move every simulation up to now and score the ones that are due."""
+        current = _utc(now)
+        indoor, outdoor, target = _finite(indoor_c), _finite(outdoor_c), _finite(target_c)
+        if current is None or indoor is None or outdoor is None:
             return False
-        if self._last_observation is not None and observed_at <= self._last_observation:
+        if self._at is not None and current <= self._at:
             return False
-        self._last_observation = observed_at
-        actual = _finite(current_c)
-        if actual is not None and not -100 <= actual <= 100:
-            actual = None
-        pending: list[tuple[str, datetime, float]] = []
+        previous, self._at = self._at, current
         changed = False
-        for horizon, target_at, predicted in self._pending:
-            offset = observed_at - target_at
-            if timedelta(0) <= offset <= _MATCH_TOLERANCE and actual is not None:
-                self._scores[horizon].append((observed_at, actual - predicted))
-                changed = True
-            elif observed_at > target_at + _MATCH_TOLERANCE:
-                changed = True
-                continue
-            else:
-                pending.append((horizon, target_at, predicted))
-        self._pending = pending
+        if previous is None or current - previous > _LONGEST_GAP:
+            changed = bool(self._simulations)
+            self._simulations = []
+        else:
+            minutes = int(current.timestamp() // 60) - int(previous.timestamp() // 60)
+            for simulation in self._simulations:
+                simulation.temperature, simulation.response = model.advance(
+                    simulation.temperature, simulation.response, target, outdoor, minutes
+                )
+                for name, horizon in _HORIZONS.items():
+                    if previous < simulation.started + horizon <= current:
+                        self._scores[name].append((current, indoor - simulation.temperature))
+                        changed = True
+            self._simulations = [
+                item for item in self._simulations if current - item.started < _HORIZONS["24h"]
+            ]
+        hour = int(current.timestamp() // 3600)
+        if (model.identified and model.sample_count >= _MIN_WINDOWS
+                and (self._last_start_hour is None or hour > self._last_start_hour)):
+            self._last_start_hour = hour
+            self._simulations.append(_Simulation(current, indoor, model.current_response))
+            changed = True
         return changed
 
     def metrics(self) -> dict[str, dict[str, float | int | None]]:
@@ -123,8 +133,14 @@ class ForecastAccuracyTracker:
             }
         return result
 
-    def readiness_metrics(self, now: datetime) -> dict[str, dict[str, float | int | str | None]]:
+    def readiness_metrics(
+        self, now: datetime, *, tolerance_c: float = 0.0
+    ) -> dict[str, dict[str, float | int | str | None]]:
         """Return recent, non-future evidence used by the readiness gate.
+
+        ``tolerance_c`` is half the thermostat's reporting step. A reading of
+        19.5 from a half-degree thermostat means anything from 19.25 to 19.75,
+        so a forecast inside that range has no measurable error.
 
         Only observations from the seven days ending at ``now`` are included.
         This method does not change the stored score cohorts, so callers can
@@ -139,7 +155,10 @@ class ForecastAccuracyTracker:
                 for at, error in samples
                 if current is not None and current - timedelta(days=7) <= at <= current
             ]
-            errors = [error for _, error in recent]
+            errors = [
+                (1 if error > 0 else -1) * max(0.0, abs(error) - max(0.0, tolerance_c))
+                for _, error in recent
+            ]
             times = [at for at, _ in recent]
             result[horizon] = {
                 "mae_c": sum(abs(error) for error in errors) / len(errors) if errors else None,
@@ -153,70 +172,62 @@ class ForecastAccuracyTracker:
         return result
 
     def to_dict(self) -> dict[str, object]:
-        """Return a JSON-compatible snapshot with bounded pending and score data."""
+        """Return a JSON-compatible snapshot of the simulations and scores."""
         return {
-            "version": 1,
-            "pending": [
-                {"horizon": horizon, "target_at": target_at.isoformat(), "predicted_c": predicted}
-                for horizon, target_at, predicted in self._pending
+            "version": 2,
+            "simulations": [
+                [item.started.isoformat(), round(item.temperature, 4), round(item.response, 4)]
+                for item in self._simulations
             ],
             "scores": {
-                horizon: [{"observed_at": at.isoformat(), "error_c": error} for at, error in samples]
+                horizon: [[at.isoformat(), round(error, 4)] for at, error in samples]
                 for horizon, samples in self._scores.items()
             },
-            "last_issue_hour": self._last_issue_hour,
-            "last_observation": self._last_observation.isoformat() if self._last_observation else None,
+            "last_start_hour": self._last_start_hour,
+            "at": self._at.isoformat() if self._at else None,
         }
 
     @classmethod
     def from_dict(cls, value: object, *, now: datetime | None = None) -> ForecastAccuracyTracker:
-        """Restore a validated snapshot; optionally discard entries stale at ``now``.
+        """Restore a validated snapshot, ignoring malformed or future records.
 
-        Unknown versions and malformed records are ignored safely. A supplied
-        ``now`` also rejects future-dated records and pending forecasts whose
-        scoring window has already passed.
+        Version 1 scored forecasts that could not know who would go out or turn
+        the heating up, so its errors say little about the house. They are not
+        carried over.
         """
         tracker = cls()
         current = _utc(now) if now is not None else None
         if now is not None and current is None:
             return tracker
-        if not isinstance(value, dict) or value.get("version") != 1:
+        if not isinstance(value, dict) or value.get("version") != 2:
             return tracker
-        last_hour = value.get("last_issue_hour")
-        if isinstance(last_hour, int) and not isinstance(last_hour, bool):
-            if current is None or last_hour <= int(current.timestamp() // 3600):
-                tracker._last_issue_hour = last_hour
-        last_observation = _parse_datetime(value.get("last_observation"))
-        if last_observation is not None and (current is None or last_observation <= current):
-            tracker._last_observation = last_observation
 
-        raw_pending = value.get("pending")
-        if isinstance(raw_pending, list):
-            for record in raw_pending[-_MAX_PENDING:]:
-                if not isinstance(record, dict):
-                    continue
-                horizon, target, predicted = record.get("horizon"), _parse_datetime(record.get("target_at")), _finite(record.get("predicted_c"))
-                if not isinstance(horizon, str) or horizon not in _HORIZONS or target is None or predicted is None:
-                    continue
-                if not -100 <= predicted <= 100:
-                    continue
-                if current is not None and (target > current + timedelta(hours=24) + _MATCH_TOLERANCE or target + _MATCH_TOLERANCE < current):
-                    continue
-                tracker._pending.append((horizon, target, predicted))
+        def past(at: datetime | None) -> bool:
+            return at is not None and (current is None or at <= current)
 
-        raw_scores = value.get("scores")
-        if isinstance(raw_scores, dict):
-            for horizon in _HORIZONS:
-                records = raw_scores.get(horizon)
-                if not isinstance(records, list):
+        hour = value.get("last_start_hour")
+        if isinstance(hour, int) and not isinstance(hour, bool):
+            if current is None or hour <= int(current.timestamp() // 3600):
+                tracker._last_start_hour = hour
+        at = _parse_datetime(value.get("at"))
+        tracker._at = at if past(at) else None
+        simulations = value.get("simulations")
+        for row in simulations[-24:] if isinstance(simulations, list) else ():
+            if not isinstance(row, list) or len(row) != 3:
+                continue
+            started, temperature, response = _parse_datetime(row[0]), _finite(row[1]), _finite(row[2])
+            if (past(started) and temperature is not None and -50 <= temperature <= 100
+                    and response is not None and 0 <= response <= 1):
+                tracker._simulations.append(_Simulation(started, temperature, response))
+        scores = value.get("scores")
+        for horizon in _HORIZONS:
+            rows = scores.get(horizon) if isinstance(scores, dict) else None
+            for row in rows[-_SCORES_PER_HORIZON:] if isinstance(rows, list) else ():
+                if not isinstance(row, list) or len(row) != 2:
                     continue
-                for record in records[-_SCORES_PER_HORIZON:]:
-                    if not isinstance(record, dict):
-                        continue
-                    at, error = _parse_datetime(record.get("observed_at")), _finite(record.get("error_c"))
-                    if at is None or error is None or abs(error) > 200 or (current is not None and at > current):
-                        continue
-                    tracker._scores[horizon].append((at, error))
+                observed, error = _parse_datetime(row[0]), _finite(row[1])
+                if past(observed) and error is not None and abs(error) <= 200:
+                    tracker._scores[horizon].append((observed, error))
         return tracker
 
 

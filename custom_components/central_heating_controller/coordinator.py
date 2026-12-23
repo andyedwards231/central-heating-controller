@@ -52,12 +52,10 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .config_flow import _climate_capabilities, _default_settings, _validate_settings
 from .const import (
-    CONF_SMART_SCHEDULE_ENABLED,
     CONF_SMART_COMFORT_SCHEDULE,
     CONF_SMART_NIGHT_START,
     CONF_SMART_NIGHT_END,
     CONF_SMART_NIGHT_TEMPERATURE,
-    CONF_SMART_DAYTIME_DROP,
     CONF_ACTIVE_HVAC_MODE,
     CONF_ARRIVAL_TIME,
     CONF_CLIMATE,
@@ -70,21 +68,24 @@ from .const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     CONF_GAS_RATE,
     CONF_GAS_CONSUMPTION,
     CONF_GAS_PREVIOUS_CONSUMPTION,
     CONF_WEATHER,
     CONF_OUTDOOR_TEMP,
     CONF_HEATING_ACTIVITY,
+    BOOST_RISE_C,
     HEAT_BLAST_MINUTES,
+    MAX_BOOST_MINUTES,
+    MIN_BOOST_MINUTES,
     NAME,
     OPT_RESET_LEARNING_REQUESTED,
 )
-from .forecasting import ThermalForecaster, ForecastPoint
+from .forecasting import ThermalForecaster
 from .heating_cost import HeatingCostModel
 from .forecast_accuracy import ForecastAccuracyTracker
-from .forecast_inputs import ForecastInputs, _celsius
+from .forecast_inputs import ForecastInputs, _celsius, outdoor_temperature
+from .history import HeatingHistory
 from .models import (
     ControlInputs,
     ControlResult,
@@ -98,12 +99,17 @@ from .models import (
 from .policy import evaluate_policy
 from .repairs import sync_missing_entity_issues
 from .readiness import evaluate_readiness
+from .replay import HISTORY_DAYS, async_recorded_states, replay, signal_from
 from .storage import ControllerStore
-from .smart_schedule import plan_smart_schedule, parse_weekly_schedule, is_comfort_window
+from .smart_schedule import HeatingTimes, full_week, plan_smart_schedule
 from .travel import destination_is_home, preheat_timing
 
 _LOGGER = logging.getLogger(__name__)
 _INVALID_STATE_VALUES = {STATE_UNKNOWN, STATE_UNAVAILABLE}
+# Many thermostats and radiator valves only speak up when a reading changes,
+# which can take all night in a steady room. A sensor Home Assistant still
+# calls available is believed for a day.
+_SENSOR_MAX_AGE = timedelta(hours=24)
 _SETTING_KEYS = {
     CONF_ACTIVE_HVAC_MODE,
     CONF_HIGH_TEMP,
@@ -136,6 +142,16 @@ class _CommandRecord:
     issued_monotonic: float
     generation: int
     context: Context
+
+
+_PROBLEMS = {
+    "temperature_out_of_range": "The thermostat can't be set to that temperature.",
+    "smart_temperature_out_of_range": "Night can't be warmer than comfort, or outside the thermostat's limits.",
+    "temperature_step": "The thermostat can't be set that finely.",
+    "temperature_order": "Comfort can't be cooler than daytime, or daytime cooler than away.",
+    "invalid_comfort_schedule": "Comfort times on the same day can't overlap, and must start before they end.",
+    "invalid_smart_time": "Night needs a different start and end time.",
+}
 
 
 @dataclass(frozen=True)
@@ -245,6 +261,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._target_command_records: deque[_CommandRecord] = deque(maxlen=_COMMAND_RECORD_LIMIT)
         self._hvac_command_records: deque[_CommandRecord] = deque(maxlen=_COMMAND_RECORD_LIMIT)
         self._event_unsubscribers: list[Callable[[], None]] = []
+        self._on_closed: list[Callable[[], None]] = []
         self._skip_duplicate_listener_update = False
         self._accepting_events = True
         self._draining_events = False
@@ -264,11 +281,37 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._preview_context = None
         self._preview_cache = None
         self._smart_target = None
+        self._warming_for: datetime | None = None
+        self._times_cache: tuple[str, HeatingTimes] | None = None
+        self.history = HeatingHistory(self.time_zone)
+        self._history_saved_at: datetime | None = None
         self._smart_healthy_since: datetime | None = None
-        self._smart_health_context = None
+        self._learning_dirty = False
         self._smart_health_checked_at: datetime | None = None
         self._command_error: str | None = None
         self._in_place_options: dict | None = None
+
+    @property
+    def time_zone(self):
+        """The home's own time zone, which the comfort times are written in."""
+        return dt_util.get_time_zone(self.hass.config.time_zone) or dt_util.UTC
+
+    def _period(self, at: datetime) -> str:
+        """Return comfort, night or daytime from the weekly comfort times."""
+        return self._heating_times().period(at.astimezone(self.time_zone))
+
+    def _heating_times(self) -> HeatingTimes:
+        settings = self.smart_settings()
+        key = json.dumps([settings["weekly_schedule"], settings["night_start"], settings["night_end"]])
+        if self._times_cache is None or self._times_cache[0] != key:
+            self._times_cache = (key, HeatingTimes.from_settings(
+                settings["weekly_schedule"], settings["night_start"], settings["night_end"]))
+        return self._times_cache[1]
+
+    def blast_active(self, now: datetime | None = None) -> bool:
+        """Whether a boost is running."""
+        until = self.persistent_state.blast_until
+        return until is not None and until > (now or dt_util.utcnow())
 
     @property
     def controller_mode(self) -> str:
@@ -329,20 +372,14 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 self.forecast_accuracy = ForecastAccuracyTracker.from_dict(
                     self.persistent_state.forecast_accuracy, now=dt_util.utcnow()
                 )
-            elif self.persistent_state.smart_control_enabled:
-                # Consent for one room/sensor combination cannot authorise a
-                # different installation after it eventually learns again.
-                self.persistent_state.smart_control_enabled = False
-                await self.store.async_save(self.persistent_state)
+            else:
+                # What was learned with other sensors says nothing about these.
+                self.persistent_state.smart_control_proven = False
+            self.history = HeatingHistory.from_dict(
+                self.persistent_state.history, self.time_zone, dt_util.utcnow())
 
             if self.entry.options.get(OPT_RESET_LEARNING_REQUESTED) is True:
-                self.persistent_state.smart_control_enabled = False
-                self.heating_cost_model = HeatingCostModel()
-                self.persistent_state.learned_rate = None
-                self.persistent_state.learned_sample_count = 0
-                self.thermal_model = ThermalForecaster()
-                self.forecast_accuracy = ForecastAccuracyTracker()
-                self._copy_learning_state()
+                self._forget_learning()
                 await self.store.async_save(self.persistent_state)
                 options = dict(self.entry.options)
                 options.pop(OPT_RESET_LEARNING_REQUESTED, None)
@@ -356,7 +393,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 config[CONF_CLIMATE],
                 *config[CONF_PERSONS],
                 config[CONF_HOME_ZONE],
-                config[CONF_SCHEDULE],
                 config[CONF_DESTINATION],
             ]
             if config.get(CONF_ARRIVAL_TIME):
@@ -367,10 +403,14 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                     async_track_state_change_event(self.hass, entity_id, self._handle_state_change)
                 )
             if self.hass.state is not CoreState.running:
+                @callback
+                def started(event: Event) -> None:
+                    # It has fired, so there is nothing left to unsubscribe from.
+                    self._event_unsubscribers.remove(unsubscribe)
+                    self._handle_state_change(event)
+
                 self._event_unsubscribers.append(
-                    self.hass.bus.async_listen_once(
-                        EVENT_HOMEASSISTANT_STARTED, self._handle_state_change
-                    )
+                    unsubscribe := self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, started)
                 )
             await self.async_config_entry_first_refresh()
         except BaseException:
@@ -387,14 +427,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         old_state = old_state if isinstance(old_state, State) else None
         new_state = new_state if isinstance(new_state, State) else None
         entity_id = event.data.get("entity_id")
-        if entity_id == self.config[CONF_SCHEDULE]:
-            self.forecast_inputs.invalidate_schedule(entity_id)
-            self._preview_cache = None
-            # A normal on/off edge follows the timetable already used to plan.
-            # Preserve evidence across it, but remember even a brief outage
-            # if the schedule recovers before the queued refresh runs.
-            if new_state is None or new_state.state not in ("on", "off"):
-                self._smart_healthy_since = None
         transition_probe = _CapturedEvent(
             entity_id=entity_id,
             old_state=old_state,
@@ -532,10 +564,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             or _targets_match(new_state, old_target, new_target)
             or self._last_policy_fingerprint is None
             or not self.persistent_state.auto_mode
-            or (
-                self.persistent_state.blast_until is not None
-                and self.persistent_state.blast_until > dt_util.utcnow()
-            )
+            or self.blast_active()
         ):
             return
 
@@ -668,8 +697,21 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 return
         super().async_update_listeners()
 
+    @callback
+    def async_on_closed(self, action: Callable[[], None]) -> Callable[[], None]:
+        """Run an action when this controller stops, for screens showing it."""
+        self._on_closed.append(action)
+
+        def cancel() -> None:
+            if action in self._on_closed:
+                self._on_closed.remove(action)
+
+        return cancel
+
     async def async_shutdown(self) -> None:
         """Stop new work, drain event handlers, and wait for active evaluation."""
+        while self._on_closed:
+            self._on_closed.pop()()
         self._commands_stopped = True
         self._accepting_events = False
         self._draining_events = True
@@ -707,8 +749,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             return False
         config = self.config
         entity_id = event.entity_id
-        if entity_id == config[CONF_SCHEDULE]:
-            return (old_state.state == "on") != (new_state.state == "on")
         if entity_id in config[CONF_PERSONS]:
             old_people = dict(self._admitted_person_states)
             old_people[entity_id] = old_state
@@ -764,7 +804,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         settings = self.settings
         fallback = min(settings.fallback_warmup_minutes, settings.maximum_warmup_minutes)
         if (not self._available(climate) or climate is None
-                or not timedelta(0) <= now - climate.last_reported <= timedelta(minutes=30)):
+                or not timedelta(0) <= now - climate.last_reported <= _SENSOR_MAX_AGE):
             return fallback, "fallback"
         capabilities = _temperature_capabilities(climate, self.hass.config.units.temperature_unit)
         if capabilities is None:
@@ -775,13 +815,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             return fallback, "fallback"
         if indoor >= target:
             return 0, "at_target"
-        outside_state = self.hass.states.get(self.config.get(CONF_OUTDOOR_TEMP, ""))
-        if (not self._available(outside_state) or outside_state is None
-                or not timedelta(0) <= now - outside_state.last_reported <= timedelta(hours=2)
-                or self._heating_demand(climate) is None):
-            return fallback, "fallback"
-        outdoor = _celsius(outside_state.state, outside_state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
-        if outdoor is None:
+        outdoor = self._outdoor_c(now)
+        if outdoor is None or self._heating_demand(climate) is None:
             return fallback, "fallback"
         try:
             minutes = self.thermal_model.warmup_minutes(
@@ -790,6 +825,10 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         except (TypeError, ValueError, OverflowError):
             return fallback, "fallback"
         return (minutes, "thermal_model") if minutes is not None else (fallback, "fallback")
+
+    def _outdoor_c(self, now: datetime) -> float | None:
+        return outdoor_temperature(
+            self.hass, self.config.get(CONF_OUTDOOR_TEMP), self.config.get(CONF_WEATHER), now)
 
     def _learned_heat_gain(self, climate: State | None) -> float | None:
         """Keep the existing rate entity, now explicitly showing thermal heat gain."""
@@ -854,6 +893,21 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self.persistent_state.thermal_model = self.thermal_model.to_dict() | {"sources": self._learning_sources()}
         self.persistent_state.forecast_accuracy = self.forecast_accuracy.to_dict()
         self.persistent_state.heating_cost = self.heating_cost_model.export_state() | {"sources": self._cost_sources()}
+        self.persistent_state.history = self.history.to_dict()
+
+    def _forget_learning(self) -> None:
+        """Start again, using nothing from before now."""
+        self.persistent_state.learned_rate = None
+        self.persistent_state.learned_sample_count = 0
+        self.persistent_state.smart_control_proven = False
+        self.persistent_state.learning_since = dt_util.utcnow()
+        self.heating_cost_model = HeatingCostModel()
+        self.thermal_model = ThermalForecaster()
+        self.forecast_accuracy = ForecastAccuracyTracker()
+        self._smart_healthy_since = None
+        self._warming_for = None
+        self._preview_cache = None
+        self._copy_learning_state()
 
     async def _async_update_data(self) -> ControllerState:
         """Track a complete evaluation so shutdown can await it."""
@@ -863,10 +917,15 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         except asyncio.CancelledError:
             self._skip_duplicate_listener_update = False
             raise
+        except UpdateFailed:
+            raise
         except Exception:
-            if not self.persistent_state.smart_control_enabled:
+            # Only a cycle that was waiting for the plan still owes the
+            # thermostat a target. Otherwise the comfort time already went out.
+            if not (self.persistent_state.smart_control_enabled
+                    and self.persistent_state.smart_control_proven):
                 raise
-            _LOGGER.exception("Intelligent heating failed; restoring the existing schedule")
+            _LOGGER.exception("Working out the heating plan failed; using the set comfort times")
             self._smart_healthy_since = None
             result = self._fallback_result(dt_util.utcnow())
             if self.data is None:
@@ -875,13 +934,13 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             else:
                 state = replace(self.data, result=result)
             readiness = {"ready": False, "checks": [{"key": "calculation", "label": "Heating calculation",
-                         "passed": False, "detail": "A calculation failed. The existing heating schedule is in control; check Home Assistant logs."}],
+                         "passed": False, "detail": "A calculation failed. Heating follows the set comfort times; check the Home Assistant logs."}],
                          "blockers": ["Heating calculation"]}
             readiness.update(self._smart_control_description(readiness, False, result.status))
             state = replace(state, smart_readiness=readiness,
                             smart_plan={"state": "unavailable", "preview": True, "forecast": []},
                             temperature_forecast={"forecast": [], "confidence": "learning",
-                                                  "reason": "Intelligent heating calculation failed"})
+                                                  "reason": "The heating calculation failed"})
             self._publish_state(state)
             await self._async_apply_commands(self._climate_state(), result.hvac_mode, result.target_temperature)
             return state
@@ -904,7 +963,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             for entity_id in config[CONF_PERSONS]
         }
         home_zone = self.hass.states.get(config[CONF_HOME_ZONE])
-        schedule = self.hass.states.get(config[CONF_SCHEDULE])
         destination = self.hass.states.get(config[CONF_DESTINATION])
         arrival_entity = config.get(CONF_ARRIVAL_TIME)
         eta = self.hass.states.get(arrival_entity) if arrival_entity else None
@@ -919,7 +977,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                     or any(state is None for state in person_states.values()),
                 ),
                 (CONF_HOME_ZONE, home_zone is None),
-                (CONF_SCHEDULE, schedule is None),
                 (CONF_DESTINATION, destination is None),
                 (CONF_ARRIVAL_TIME, arrival_entity_missing),
             )
@@ -951,7 +1008,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         if away_changed:
             await self.store.async_save(self.persistent_state)
         occupied = self._occupied(person_states, home_zone)
-        schedule_high = schedule is not None and schedule.state == "on"
+        period = self._period(now)
+        schedule_high = period == "comfort"
         journey_home = self._journey_home(destination, home_zone)
 
         arrival = None
@@ -985,20 +1043,20 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 blast_active = True
             else:
                 self.persistent_state.blast_until = None
+                self.persistent_state.blast_target = None
                 await self.store.async_save(self.persistent_state)
 
         fingerprint: tuple[JsonPrimitive, ...] = (
             occupied,
-            schedule_high,
+            period,
             journey_home,
             preheat_ready,
             settings.high_temperature,
             settings.low_temperature,
             settings.eco_temperature,
             settings.active_hvac_mode,
+            self.smart_settings()["night_temperature"],
         )
-        if self.persistent_state.smart_control_enabled:
-            fingerprint += (self._smart_period(now),)
         override_action = self._pending_override_action
         self._pending_override_action = None
         if override_action is not None:
@@ -1041,9 +1099,12 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 eco_temperature=settings.eco_temperature,
                 active_hvac_mode=settings.active_hvac_mode,
                 evaluated_at=now,
+                blast_target=self.persistent_state.blast_target,
+                night=period == "night",
+                night_temperature=self.smart_settings()["night_temperature"],
             )
         )
-        if self.controller_mode == "away" and thermostat_available:
+        if self.controller_mode == "away" and thermostat_available and not blast_active:
             result = ControlResult(ControllerStatus.AWAY, settings.eco_temperature,
                                    settings.active_hvac_mode, "away_mode_latched")
         state = ControllerState(
@@ -1062,14 +1123,15 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             smart_plan=(self.data.smart_plan if self.data else {}),
             smart_readiness=(self.data.smart_readiness if self.data else {}),
         )
-        # Urgent modes and legacy control never wait for planning. An opted-in
-        # Auto cycle waits for readiness before issuing exactly one target.
+        # Until early start has proved itself, the comfort times are applied
+        # straight away. After that an Auto cycle waits for the plan, so the
+        # thermostat is sent exactly one target.
         defer_control = (self.persistent_state.smart_control_enabled
+                         and self.persistent_state.smart_control_proven
                          and self.controller_mode == "auto"
                          and result.status not in (ControllerStatus.OFF, ControllerStatus.UNAVAILABLE,
                                                    ControllerStatus.HEAT_BLAST, ControllerStatus.MANUAL_OVERRIDE))
         input_signature = self._smart_input_signature()
-        cohort_signature = self._smart_input_signature(include_climate=False)
         if not defer_control:
             self._publish_state(state)
             await self._async_apply_commands(climate, result.hvac_mode, result.target_temperature)
@@ -1085,10 +1147,10 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._stale_own_target_echo = False
         self._cost_forecast = []
         self._preview_context = None
-        if config.get(CONF_WEATHER) and config.get(CONF_OUTDOOR_TEMP):
+        await self._async_learn(now, climate, current_temperature, temperature_capabilities)
+        if config.get(CONF_WEATHER):
             forecast = await self._async_temperature_forecast(
-                now, state, climate, occupied, schedule_high, journey_home, preheat_ready,
-                issue_accuracy=False,
+                now, state, climate, occupied, period, journey_home, preheat_ready,
             )
             state = replace(state, temperature_forecast=forecast)
         # Cost learning is refreshed independently from heating readiness. A
@@ -1130,8 +1192,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             # Only the chosen policy is scored; counterfactual preview forecasts
             # must never be compared with temperatures from a different policy.
             forecast = await self._async_temperature_forecast(
-                now, state, climate, occupied, schedule_high, journey_home, preheat_ready,
-                observe=False, issue_accuracy=False, smart_target=self._smart_target if active else None,
+                now, state, climate, occupied, period, journey_home, preheat_ready,
+                smart_target=self._smart_target if active else None,
             )
             state = replace(state, temperature_forecast=forecast)
             if active and not forecast.get("forecast"):
@@ -1148,12 +1210,12 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             state = replace(state, result=result)
             readiness["ready"] = False
             readiness["checks"].append({"key": "input_changed", "label": "Current inputs",
-                                        "passed": False, "detail": "Inputs changed while planning. Using the existing schedule while a new plan is calculated."})
+                                        "passed": False, "detail": "Inputs changed while planning. Using the set comfort times while a new plan is worked out."})
             readiness["blockers"].append("Inputs changed while planning")
         readiness.update(self._smart_control_description(readiness, active, state.result.status))
         if active:
             preview = dict(preview, state="active", preview=False,
-                           explanation="Intelligent heating is controlling the thermostat. Safety checks are monitored continuously.")
+                           explanation="Heating starts early enough to be warm on time.")
         try:
             if defer_control:
                 cost = await self._async_heating_cost(now, climate)
@@ -1194,8 +1256,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 label = "Thermostat command failed" if self._command_error else "Inputs changed during thermostat command"
                 readiness = dict(readiness, ready=False, blockers=readiness["blockers"] + [label])
                 readiness["checks"] = readiness["checks"] + [{"key": "command_guard", "label": label,
-                    "passed": False, "detail": self._command_error or "Using the current mode and existing schedule while a new plan is calculated."}]
-                # One bounded attempt restores the current legacy intent even
+                    "passed": False, "detail": self._command_error or "Using the set comfort times while a new plan is worked out."}]
+                # One bounded attempt restores the set comfort times even
                 # when a priority change arrived during set_temperature itself.
                 await self._async_apply_commands(self._climate_state(), result.hvac_mode,
                                                  result.target_temperature)
@@ -1205,33 +1267,19 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                                 temperature_forecast={"forecast": [], "confidence": "learning",
                                                       "reason": label})
                 self._publish_state(state)
-        if not self._command_error and cohort_signature == self._smart_input_signature(include_climate=False):
-            await self._async_record_forecast(now, state.temperature_forecast)
         return state
-
-    async def _async_record_forecast(self, now, forecast) -> None:
-        unit = forecast.get("temperature_unit")
-        points = []
-        for item in forecast.get("forecast", []):
-            at = dt_util.parse_datetime(str(item.get("datetime", "")))
-            temperature = _celsius(item.get("temperature"), unit)
-            if at is not None and at.tzinfo is not None and temperature is not None:
-                points.append(ForecastPoint(at, temperature, 0.0, None, False))
-        if points and self.forecast_accuracy.issue(now, tuple(points)):
-            self._copy_learning_state()
-            try:
-                await self.store.async_save(self.persistent_state)
-            except Exception:
-                _LOGGER.warning("Unable to persist forecast accuracy", exc_info=True)
 
     def _publish_state(self, state: ControllerState) -> None:
         if state != self.data:
+            # One refresh can publish twice: control first, then the forecast.
+            # Only the coordinator's own closing notification is redundant.
+            self._skip_duplicate_listener_update = False
             self.async_set_updated_data(state)
             self._skip_duplicate_listener_update = True
 
     def _smart_input_signature(self, *, include_climate=True) -> tuple:
         """Detect source changes while planning yields to the event loop."""
-        keys = (CONF_CLIMATE, CONF_HOME_ZONE, CONF_SCHEDULE, CONF_DESTINATION,
+        keys = (CONF_CLIMATE, CONF_HOME_ZONE, CONF_DESTINATION,
                 CONF_ARRIVAL_TIME, CONF_OUTDOOR_TEMP, CONF_WEATHER, CONF_HEATING_ACTIVITY)
         entities = [self.config.get(key) for key in keys] + self.config[CONF_PERSONS]
         return (json.dumps(self.config, sort_keys=True),
@@ -1241,16 +1289,18 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                       for entity in entities if entity and (include_climate or entity != self.config[CONF_CLIMATE])))
 
     def _fallback_result(self, now: datetime) -> ControlResult:
-        """Re-read priority modes and the legacy schedule after a changed input."""
+        """Follow the set comfort times and priority modes as they are right now."""
         settings = self.settings
         climate = self._climate_state()
-        schedule = self.hass.states.get(self.config[CONF_SCHEDULE])
+        period = self._period(now)
+        blast_active = self.blast_active(now)
         result = evaluate_policy(ControlInputs(
             thermostat_available=self._available(climate),
             auto_mode=self.persistent_state.auto_mode,
-            blast_active=self.persistent_state.blast_until is not None and self.persistent_state.blast_until > now,
+            blast_active=blast_active, blast_target=self.persistent_state.blast_target,
             manual_override_target=self.persistent_state.manual_override_target,
-            occupied=self._occupied(), schedule_high=schedule is not None and schedule.state == "on",
+            occupied=self._occupied(), schedule_high=period == "comfort",
+            night=period == "night", night_temperature=self.smart_settings()["night_temperature"],
             journey_home=self._journey_home(self.hass.states.get(self.config[CONF_DESTINATION])),
             preheat_ready=self._preheat_ready(self.hass.states.get(self.config.get(CONF_ARRIVAL_TIME, "")), now),
             current_temperature=None,
@@ -1258,40 +1308,24 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             eco_temperature=settings.eco_temperature, active_hvac_mode=settings.active_hvac_mode,
             evaluated_at=now,
         ))
-        if self.controller_mode == "away" and self._available(climate):
+        if self.controller_mode == "away" and self._available(climate) and not blast_active:
             return ControlResult(ControllerStatus.AWAY, settings.eco_temperature,
                                  settings.active_hvac_mode, "away_mode_latched")
         return result
 
-    def _smart_period(self, now: datetime) -> str:
-        """Manual overrides end at a comfort/night boundary, never each replan."""
-        settings = self.smart_settings()
-        local = now.astimezone(dt_util.get_time_zone(self.hass.config.time_zone))
-        weekly = settings["weekly_schedule"]
-        if any(weekly.values()):
-            comfort = is_comfort_window(local, parse_weekly_schedule(weekly))
-        else:
-            schedule = self.hass.states.get(self.config[CONF_SCHEDULE])
-            comfort = schedule is not None and schedule.state == "on"
-        clock = local.strftime("%H:%M")
-        start, end = settings["night_start"], settings["night_end"]
-        night = start <= clock < end if start < end else clock >= start or clock < end
-        return "comfort" if comfort else "night" if night else "daytime"
-
     def _smart_readiness(self, now, state, plan, occupied, journey_home) -> dict:
-        """Fail closed on missing evidence; require an hour of passing checks."""
+        """Check the learning and live inputs; the first time, for a whole hour."""
+        proven = self.persistent_state.smart_control_proven
+
         def fresh(entity, limit):
             return (self._available(entity) and timedelta(0) <= now - entity.last_reported <= limit)
 
         def check(key, label, passed, detail):
-            return {"key": key, "label": label, "passed": bool(passed), "detail": detail}
+            return {"key": key, "label": label, "passed": bool(passed),
+                    "detail": "Working." if passed and key != "stable" else detail}
 
         climate = self._climate_state()
-        outdoor = self.hass.states.get(self.config.get(CONF_OUTDOOR_TEMP, ""))
         weather = self.hass.states.get(self.config.get(CONF_WEATHER, ""))
-        schedule = self.hass.states.get(self.config[CONF_SCHEDULE])
-        people = [self.hass.states.get(entity) for entity in self.config[CONF_PERSONS]]
-        zone = self.hass.states.get(self.config[CONF_HOME_ZONE])
         eta_id = self.config.get(CONF_ARRIVAL_TIME)
         eta = self.hass.states.get(eta_id) if eta_id else None
         destination = self.hass.states.get(self.config[CONF_DESTINATION])
@@ -1304,13 +1338,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                       and timedelta(0) <= now - generated <= timedelta(minutes=6))
         capabilities, error = (_climate_capabilities(climate, self.hass.config.units.temperature_unit)
                                if climate else (None, "unavailable"))
-        rate = self.hass.states.get(self.config.get(CONF_GAS_RATE, ""))
-        rate_value = None
-        try:
-            if self._available(rate) and rate.attributes.get("unit_of_measurement") == "GBP/kWh":
-                rate_value = _finite_float(float(rate.state))
-        except (ValueError, TypeError, OverflowError):
-            pass
         try:
             calibration = self.heating_cost_model.calibration()
         except Exception:
@@ -1323,42 +1350,31 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                      and timedelta(0) <= now - interval <= timedelta(hours=72))
         checks = [
             check("thermostat", "Indoor temperature and thermostat",
-                  fresh(climate, timedelta(minutes=30)) and state.current_temperature is not None
+                  fresh(climate, _SENSOR_MAX_AGE) and state.current_temperature is not None
                   and not error and capabilities is not None
                   and self.settings.active_hvac_mode in ("heat", "auto"),
-                  "Needs a valid heating thermostat and an indoor reading within 30 minutes."),
-            check("outdoor", "Outdoor temperature", fresh(outdoor, timedelta(hours=2)),
-                  "Needs a usable outdoor temperature reported within two hours."),
+                  "The thermostat isn't reporting a room temperature."),
+            check("outdoor", "Outdoor temperature", self._outdoor_c(now) is not None,
+                  "The outdoor temperature isn't available."),
             check("weather", "Weather forecast", self._available(weather) and bool(state.temperature_forecast.get("forecast")),
-                  state.temperature_forecast.get("reason") or "Needs a complete, usable 24-hour hourly weather forecast."),
+                  state.temperature_forecast.get("reason") or "The hourly weather forecast isn't available."),
             check("demand", "Heating activity signal", self._heating_demand(climate) is not None,
-                  "Needs a valid heating demand reading within 30 minutes."),
-            check("occupancy", "Household presence", bool(people) and all(self._available(p) for p in people)
-                  and self._available(zone), "All configured people and the home zone must be available."),
-            check("schedule", "Existing fallback schedule", self._available(schedule) and schedule.state in ("on", "off"),
-                  "The existing on/off schedule must be available for fallback."),
+                  "The heating activity sensor isn't reporting."),
             check("arrival", "Arrival time", arrival_ok,
-                  "A homeward journey needs a valid future arrival time and fresh journey reports; otherwise existing preheating is used."),
+                  "The journey home has no usable arrival time."),
             check("plan_fresh", "Up-to-date heating plan", plan_fresh,
-                  "The plan must have been calculated within six minutes."),
-            check("preview_enabled", "Schedule planning enabled", self.smart_settings()["enabled"],
-                  "Enable schedule planning before using intelligent control."),
+                  "The heating plan is out of date."),
             check("commands", "Thermostat commands", self._command_error is None,
                   self._command_error or "No thermostat command failures are outstanding."),
         ]
-        evidence = self.forecast_accuracy.readiness_metrics(now)
+        # A coarse thermostat cannot show an error smaller than half its step.
+        evidence = self.forecast_accuracy.readiness_metrics(
+            now, tolerance_c=(self.thermal_model.resolution or 0) / 2)
         result = evaluate_readiness(now, forecast=state.temperature_forecast, plan=plan,
                                     accuracy=evidence, input_checks=checks,
                                     cost_calibration=calibration,
-                                    rate_available=rate_value is not None and rate_value > 0,
-                                    gas_fresh=gas_fresh)
-        context = (json.dumps(self.smart_settings(), sort_keys=True), plan.get("existing_schedule"),
-                   self.settings.high_temperature,
-                   self.settings.eco_temperature, tuple(self._learning_sources()), occupied,
-                   self.controller_mode)
-        if context != self._smart_health_context:
-            self._smart_healthy_since = None
-            self._smart_health_context = context
+                                    rate_available=self.gas_rate() is not None,
+                                    gas_fresh=gas_fresh, proven=proven)
         if (self._smart_health_checked_at is None or now < self._smart_health_checked_at
                 or now - self._smart_health_checked_at > timedelta(minutes=2)):
             self._smart_healthy_since = None
@@ -1370,11 +1386,17 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             self._smart_healthy_since = None
         minutes = ((now - self._smart_healthy_since).total_seconds() / 60
                    if self._smart_healthy_since else 0)
-        stable = minutes >= 60
-        result["checks"].append(check("stable", "Consistent safety checks", stable,
-                                      f"{min(60, int(minutes))} of 60 consecutive minutes passing all checks. Restarts and failures restart this check."))
+        # An hour of passing every check proves the learning once. After that a
+        # restart or a sensor dropping out only pauses early start while it lasts.
+        stable = proven or minutes >= 60
+        if stable and result["ready"] and not proven:
+            self.persistent_state.smart_control_proven = True
+            self._learning_dirty = True
+        result["checks"].append(check("stable", "Steady for an hour", stable,
+                                      f"{min(60, int(minutes))} of 60 minutes passing every check."))
+        result["steady_minutes"] = 60 if stable else int(minutes)
         if not stable:
-            result["blockers"].append("Consistent safety checks")
+            result["blockers"].append("Steady for an hour")
         result["ready"] = result["ready"] and stable
         result["recent_accuracy"] = evidence
         return result
@@ -1389,19 +1411,17 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         paused = self.controller_mode != "auto" or status in (
             ControllerStatus.MANUAL_OVERRIDE, ControllerStatus.HEAT_BLAST, ControllerStatus.UNAVAILABLE)
         if active:
-            control, explanation = "active", "Intelligent heating is controlling the thermostat."
+            control, explanation = "active", "Heating starts early enough to be warm on time."
         elif enabled and paused:
-            control, explanation = "paused", "Intelligent heating is paused by the current mode or override."
+            control, explanation = "paused", "Early start is paused by the current mode, boost or manual change."
         elif enabled:
-            control, explanation = "fallback", "Using the existing heating schedule until all safety checks pass again."
+            control, explanation = "fallback", "Heating starts at the set comfort times for now."
         else:
-            control = "preview"
-            explanation = ("Ready to enable. The existing heating schedule remains in control."
-                           if readiness["ready"] else "Preview only. The existing heating schedule remains in control.")
+            control, explanation = "preview", "Early start is turned off. Heating starts at the set comfort times."
         if self._command_error:
             explanation = self._command_error
         learning_keys = {"thermal_windows", "model_score", "heating_response", "demand_model",
-                         "accuracy_1h", "accuracy_6h", "accuracy_24h"}
+                         "accuracy_1h", "accuracy_6h", "accuracy_24h", "stable"}
         learning = any(item["key"] in learning_keys and not item["passed"] for item in readiness["checks"])
         return {"state": "ready" if readiness["ready"] else "learning" if learning else "blocked",
                 "live_control_enabled": enabled, "control_state": control,
@@ -1416,8 +1436,10 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             value = _finite_float(TemperatureConverter.convert(self._smart_target(now), "°C", cap.unit))
         except (ValueError, TypeError, OverflowError):
             return None
-        lower = min(self.settings.eco_temperature, self.smart_settings()["night_temperature"])
-        upper = self.settings.high_temperature
+        settings = self.settings
+        night = self.smart_settings()["night_temperature"]
+        lower = min(settings.eco_temperature, night)
+        upper = max(settings.high_temperature, night)
         if value is None or not max(lower, cap.minimum) - 1e-6 <= value <= min(upper, cap.maximum) + 1e-6:
             return None
         if cap.step:
@@ -1440,13 +1462,9 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         return transform
 
     async def async_set_smart_control(self, enabled: bool) -> None:
-        """Refresh before explicit opt-in; never arm an unready controller."""
+        """Allow or forbid early start. While learning, on means "when ready"."""
         if not isinstance(enabled, bool):
             raise TypeError("enabled must be a bool")
-        if enabled:
-            await self.async_refresh()
-            if not self.data.smart_readiness.get("ready") or self.controller_mode != "auto":
-                raise HomeAssistantError("Intelligent heating is not ready. Review the remaining checks on the Heating dashboard.")
         previous = self.persistent_state.smart_control_enabled
         self.persistent_state.smart_control_enabled = enabled
         try:
@@ -1461,36 +1479,35 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         climate = self._climate_state()
         capabilities, error = _climate_capabilities(climate, self.hass.config.units.temperature_unit) if climate else (None, None)
         defaults = _default_settings(self.hass, capabilities) if capabilities else {
-            CONF_SMART_SCHEDULE_ENABLED: True, CONF_SMART_COMFORT_SCHEDULE: "{}",
+            CONF_SMART_COMFORT_SCHEDULE: "{}",
             CONF_SMART_NIGHT_START: "23:00", CONF_SMART_NIGHT_END: "07:00",
-            CONF_SMART_NIGHT_TEMPERATURE: 16, CONF_SMART_DAYTIME_DROP: 2,
+            CONF_SMART_NIGHT_TEMPERATURE: 16,
         }
         config = defaults | self.config
         return {
-            "enabled": config[CONF_SMART_SCHEDULE_ENABLED],
-            "weekly_schedule": json.loads(config[CONF_SMART_COMFORT_SCHEDULE]),
+            "weekly_schedule": full_week(json.loads(config[CONF_SMART_COMFORT_SCHEDULE])),
             "night_start": config[CONF_SMART_NIGHT_START],
             "night_end": config[CONF_SMART_NIGHT_END],
             "night_temperature": config[CONF_SMART_NIGHT_TEMPERATURE],
-            "daytime_drop": config[CONF_SMART_DAYTIME_DROP],
         }
 
-    async def async_update_smart_schedule(self, payload: dict) -> None:
-        """Validate the complete settings before saving an editable preview."""
+    async def async_update_comfort_times(self, changes: dict) -> None:
+        """Validate and save any of the comfort times, night hours and temperatures."""
         climate = self._climate_state()
         capabilities, error = _climate_capabilities(climate, self.hass.config.units.temperature_unit) if climate else (None, None)
         if error or capabilities is None:
-            raise HomeAssistantError("The configured thermostat capabilities are unavailable")
-        candidate = _default_settings(self.hass, capabilities) | self.config
-        mapping = {
-            "enabled": CONF_SMART_SCHEDULE_ENABLED, "weekly_schedule": CONF_SMART_COMFORT_SCHEDULE,
+            raise HomeAssistantError("The thermostat isn't available, so its limits can't be checked")
+        keys = {
+            "weekly_schedule": CONF_SMART_COMFORT_SCHEDULE,
             "night_start": CONF_SMART_NIGHT_START, "night_end": CONF_SMART_NIGHT_END,
-            "night_temperature": CONF_SMART_NIGHT_TEMPERATURE, "daytime_drop": CONF_SMART_DAYTIME_DROP,
+            "comfort_temperature": CONF_HIGH_TEMP, "daytime_temperature": CONF_LOW_TEMP,
+            "night_temperature": CONF_SMART_NIGHT_TEMPERATURE, "away_temperature": CONF_ECO_TEMP,
         }
-        candidate.update({key: payload[name] for name, key in mapping.items()})
+        candidate = _default_settings(self.hass, capabilities) | self.config
+        candidate.update({keys[name]: value for name, value in changes.items()})
         errors, normalized = _validate_settings(candidate, capabilities)
         if errors or normalized is None:
-            raise HomeAssistantError(f"Invalid schedule: {next(iter(errors.values()))}")
+            raise HomeAssistantError(_PROBLEMS.get(next(iter(errors.values())), "Those settings can't be used."))
         await self._async_update_options_in_place(dict(self.entry.options) | normalized)
 
     def handles_options_in_place(self, options) -> bool:
@@ -1502,8 +1519,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._in_place_options = dict(options)
         self._preview_cache = None
         self._smart_target = None
-        self._smart_healthy_since = None
-        self._smart_health_context = None
+        self._warming_for = None
         self.hass.config_entries.async_update_entry(self.entry, options=options)
         await self.async_refresh()
         # Number entities read options directly. Even if the policy/result is
@@ -1512,22 +1528,20 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         super().async_update_listeners()
 
     async def _async_smart_preview(self, now, state, occupied, journey_home) -> dict:
-        """Simulate proposed targets separately from every live control decision."""
+        """Work out early starts separately from every live control decision."""
         settings = self.smart_settings()
-        schedule_entity = self.config[CONF_SCHEDULE]
-        base = {"settings": settings, "preview": True, "forecast": [], "state": "disabled",
-                "schedule_entity": schedule_entity,
-                "existing_schedule": self.forecast_inputs.cached_schedule(schedule_entity)}
-        if not settings["enabled"] or self.controller_mode == "off":
+        base = {"settings": settings, "preview": True, "forecast": [], "state": "disabled"}
+        if self.controller_mode == "off":
             self._smart_target = None
-            return base | {"explanation": "Schedule preview is disabled"}
+            return base | {"explanation": "Heating is off"}
         if self._preview_context is None:
             self._smart_target = None
             return base | {"state": "unavailable", "explanation": "Waiting for temperature and weather forecasts"}
         indoor, inputs, unit = self._preview_context
         arrival = state.arrival_time if journey_home and self.controller_mode == "auto" else None
         key = (round(indoor, 1), occupied, arrival, self.controller_mode,
-               json.dumps(settings, sort_keys=True), self.settings.high_temperature, self.settings.eco_temperature,
+               json.dumps(settings, sort_keys=True), self.settings.high_temperature,
+               self.settings.low_temperature, self.settings.eco_temperature,
                self.thermal_model.sample_count, self.thermal_model.confidence,
                self.forecast_inputs.revision, inputs.current_outdoor_temperature,
                state.temperature_capabilities)
@@ -1536,9 +1550,9 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             self._smart_target = cache[3]
             return cache[2]
         try:
-            zone = dt_util.get_time_zone(self.hass.config.time_zone)
+            zone = self.time_zone
             local_now = now.astimezone(zone)
-            use_weekly_schedule = any(settings["weekly_schedule"].values())
+            times = self._heating_times()
             tomorrow_end = (local_now + timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
             desired_hours = max(36, math.ceil((tomorrow_end.astimezone(now.tzinfo) - now).total_seconds() / 300) / 12)
             hours = 24
@@ -1552,29 +1566,28 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             model = deepcopy(self.thermal_model)
             planner = partial(
                 plan_smart_schedule, local_now, indoor, inputs.outdoor_temperature,
-                model, settings["weekly_schedule"],
+                model, times,
                 occupied_at=lambda at: occupied, arrival_at=arrival,
-                comfort_at=None if use_weekly_schedule else inputs.schedule_high,
-                night_start=settings["night_start"], night_end=settings["night_end"],
                 comfort_temperature=_celsius(self.settings.high_temperature, unit),
-                daytime_drop=settings["daytime_drop"] * (5 / 9 if unit == "°F" else 1),
-                night_minimum=_celsius(settings["night_temperature"], unit),
-                away_eco=_celsius(self.settings.eco_temperature, unit), hours=hours,
+                daytime_temperature=_celsius(self.settings.low_temperature, unit),
+                night_temperature=_celsius(settings["night_temperature"], unit),
+                away_temperature=_celsius(self.settings.eco_temperature, unit), hours=hours,
                 target_transform=self._target_transform(state.temperature_capabilities),
+                warming_for=self._warming_for,
             )
             plan = await self.hass.async_add_executor_job(planner)
+            under_way = next((item for item in plan.warm_ups if item.start <= now < item.ready_by), None)
+            self._warming_for = under_way.ready_by if under_way and occupied else None
             def native(value):
                 return round(TemperatureConverter.convert(value, "°C", unit), 2) if value is not None else None
-            explanation = "Preview only. Your current heating schedule remains in control."
-            if not model.ready:
-                explanation += " Still learning how your house heats and cools."
+            explanation = "Heating follows the set comfort times."
             shortfall_explanation = None
             if not plan.feasible:
                 floor = {
                     "comfort": "comfort temperature",
-                    "daytime": "planned daytime minimum",
-                    "night": "overnight minimum",
-                }.get(plan.shortfall_kind, "planned minimum temperature")
+                    "daytime": "daytime temperature",
+                    "night": "night temperature",
+                }.get(plan.shortfall_kind, "set temperature")
                 if (
                     plan.shortfall_at is not None
                     and plan.shortfall_at.astimezone(now.tzinfo) == now
@@ -1595,14 +1608,9 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 "shortfall_kind": plan.shortfall_kind,
                 "shortfall_at": plan.shortfall_at.isoformat() if plan.shortfall_at else None,
                 "shortfall_explanation": shortfall_explanation,
-                "schedule_source": "integration" if use_weekly_schedule else "existing_schedule",
-                "recovery_lead_minutes": plan.recovery_lead_minutes,
                 "estimated_demand_hours": round(plan.total_demand_hours, 3),
-                "terminal_recovery_demand_hours": round(plan.terminal_recovery_cost_hours, 3),
-                "objective_demand_hours": round(plan.objective_demand_hours, 3),
-                "cost_basis": "Minimises predicted heating demand at a constant gas rate; savings are not measured",
-                "gap_drops": [{"start": gap.start.isoformat(), "end": gap.end.isoformat(),
-                               "drop": round(gap.drop * (1.8 if unit == "°F" else 1), 2)} for gap in plan.gap_drops],
+                "warm_ups": [{"start": item.start.isoformat(), "ready_by": item.ready_by.isoformat(),
+                              "minutes": item.minutes} for item in plan.warm_ups],
                 "forecast": [{"datetime": point.at.isoformat(), "temperature": native(point.indoor_temperature),
                               "target_temperature": native(point.target_temperature),
                               "heating_demand_percent": round(point.demand * 100, 1)}
@@ -1612,19 +1620,31 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             end = now + timedelta(hours=hours)
             def bounded_target(at):
                 if at > end:
-                    raise ValueError("Intelligent plan does not cover this forecast horizon")
+                    raise ValueError("The heating plan does not cover this forecast horizon")
                 return plan.target_at(at)
             self._smart_target = bounded_target
             self._preview_cache = (key, now, result, bounded_target)
             return result
         except Exception:
             self._smart_target = None
-            _LOGGER.warning("Smart schedule preview unavailable", exc_info=True)
-            return base | {"state": "unavailable", "explanation": "The schedule preview could not be calculated"}
+            _LOGGER.warning("Heating plan unavailable", exc_info=True)
+            return base | {"state": "unavailable", "explanation": "The heating plan could not be worked out"}
 
     def _cost_sources(self) -> list[str | None]:
         return [self.config.get(key) for key in
                 (CONF_CLIMATE, CONF_HEATING_ACTIVITY, CONF_GAS_CONSUMPTION, CONF_GAS_PREVIOUS_CONSUMPTION)]
+
+    def gas_rate(self) -> float | None:
+        """Return the gas price in pounds per kWh, when it is known."""
+        state = self.hass.states.get(self.config.get(CONF_GAS_RATE) or "")
+        if (not self._available(state) or state is None
+                or state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) != "GBP/kWh"):
+            return None
+        try:
+            rate = _finite_float(float(state.state))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return rate if rate is not None and rate > 0 else None
 
     async def _async_heating_cost(self, now: datetime, climate: State | None) -> dict:
         config = self.config
@@ -1653,20 +1673,15 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 intervals.append({"start": start, "end": end,
                                   "consumption_kwh": _finite_float(item.get("consumption_kwh", item.get("consumption")))})
         self.heating_cost_model.ingest(intervals, now)
-        rate_state = self.hass.states.get(config[CONF_GAS_RATE])
-        rate = None
-        if (self._available(rate_state) and rate_state is not None
-                and rate_state.attributes.get("unit_of_measurement") == "GBP/kWh"):
-            try:
-                rate = _finite_float(float(rate_state.state))
-            except (ValueError, TypeError, OverflowError):
-                pass
-        zone = dt_util.get_time_zone(self.hass.config.time_zone)
+        rate = self.gas_rate()
+        zone = self.time_zone
         start = now.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
         result = {}
         for index, name in enumerate(("today", "tomorrow")):
             left, right = start + timedelta(days=index), start + timedelta(days=index + 1)
-            result[name] = self.heating_cost_model.predict_day(left, right, now, self._cost_forecast, rate)
+            result[name] = self.heating_cost_model.predict_day(
+                left, right, now, self._cost_forecast, rate,
+                observed_demand_hours=self.history.day(left.date()).demand_hours if index == 0 else None)
             result[name].update({"date": left.date().isoformat(), "rate_gbp_per_kwh": rate,
                                  "rate_assumption": "Current unit rate held constant for the whole day",
                                  "calibration": self.heating_cost_model.calibration(),
@@ -1684,76 +1699,155 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
     def _heating_demand(self, climate: State | None) -> bool | float | None:
         """Read binary activity or a percentage demand, never infer it from HVAC mode."""
         entity_id = self.config.get(CONF_HEATING_ACTIVITY)
-        if entity_id:
-            activity = self.hass.states.get(entity_id)
-            if activity is not None and self._available(activity):
-                if dt_util.utcnow() - activity.last_reported > timedelta(minutes=30):
+        source = self.hass.states.get(entity_id) if entity_id else climate
+        if source is None or dt_util.utcnow() - source.last_reported > _SENSOR_MAX_AGE:
+            return None
+        return self._demand_from(source)
+
+    def _demand_from(self, source: State) -> bool | float | None:
+        """Read the heating signal from one live or recorded state."""
+        if not self._available(source):
+            return None
+        if self.config.get(CONF_HEATING_ACTIVITY):
+            value = source.state.casefold()
+            if source.attributes.get(ATTR_UNIT_OF_MEASUREMENT) == "%":
+                try:
+                    percent = float(value)
+                except (TypeError, ValueError, OverflowError):
                     return None
-                value = activity.state.casefold()
-                if activity.attributes.get(ATTR_UNIT_OF_MEASUREMENT) == "%":
-                    try:
-                        percent = float(value)
-                    except (TypeError, ValueError, OverflowError):
-                        return None
-                    return percent / 100 if math.isfinite(percent) and 0 <= percent <= 100 else None
-                if value in ("on", "true", "heating"):
-                    return True
-                if value in ("off", "false", "idle"):
-                    return False
+                return percent / 100 if math.isfinite(percent) and 0 <= percent <= 100 else None
+            if value in ("on", "true", "heating"):
+                return True
+            if value in ("off", "false", "idle"):
+                return False
             return None
-        if not self._available(climate) or climate is None:
-            return None
-        action = climate.attributes.get(ATTR_HVAC_ACTION)
-        if action == "heating":
+        action = source.attributes.get(ATTR_HVAC_ACTION)
+        if action in ("heating", "preheating"):
             return True
-        if action in ("idle", "off") or climate.state == "off":
+        if action in ("idle", "off") or source.state == "off":
             return False
         return None
 
+    async def _async_learn(
+        self, now: datetime, climate: State | None, temperature: float | None,
+        capabilities: TemperatureCapabilities | None,
+    ) -> None:
+        """Feed one minute of the real house to the learning and the daily record."""
+        unit = capabilities.unit if capabilities else self.hass.config.units.temperature_unit
+        demand = self._heating_demand(climate)
+        indoor = _celsius(temperature, unit)
+        if climate is not None and now - climate.last_reported > _SENSOR_MAX_AGE:
+            indoor = None
+        self.history.observe(now, demand, indoor_c=indoor, rate=self.gas_rate())
+        outdoor = self._outdoor_c(now)
+        # Learn from the thermostat's own setting, not a command it may not
+        # have acted on yet.
+        target = (_celsius(climate.attributes.get(ATTR_TEMPERATURE), unit)
+                  if climate is not None and climate.state != "off" else None)
+        scored = self.forecast_accuracy.observe(now, indoor, outdoor, target, self.thermal_model)
+        midnight = now.astimezone(self.time_zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        if (simulated := self.forecast_accuracy.simulated_since(midnight)) is not None:
+            self.history.note_outlook(now, simulated)
+        learned = self.thermal_model.observe(now, indoor, outdoor, demand, target_temperature=target)
+        if (learned or scored or self._learning_dirty or self._history_saved_at is None
+                or now - self._history_saved_at >= timedelta(minutes=5)):
+            self._copy_learning_state()
+            try:
+                await self.store.async_save(self.persistent_state)
+                self._history_saved_at = now
+                self._learning_dirty = False
+            except Exception:
+                _LOGGER.warning("Unable to save what was learned", exc_info=True)
+
+    async def async_catch_up(self) -> None:
+        """Fill what this integration missed from Home Assistant's own history.
+
+        The daily record gets any time Home Assistant recorded but we did not
+        see. When nothing has been scored yet, which is the case after an
+        upgrade, the learning is replayed over the last days as well.
+        """
+        now = dt_util.utcnow()
+        config = self.config
+        climate_id = config[CONF_CLIMATE]
+        demand_id = config.get(CONF_HEATING_ACTIVITY) or climate_id
+        outdoor_id = config.get(CONF_OUTDOOR_TEMP) or config.get(CONF_WEATHER)
+        since = self.persistent_state.learning_since
+        start = now - timedelta(days=HISTORY_DAYS)
+        relearn = self.forecast_accuracy.sample_count == 0 and outdoor_id is not None
+        try:
+            states = await async_recorded_states(
+                self.hass, list(dict.fromkeys(filter(None, (climate_id, demand_id, outdoor_id)))), start, now)
+            if not states:
+                return
+            capabilities = self.data.temperature_capabilities if self.data else None
+            unit = capabilities.unit if capabilities else self.hass.config.units.temperature_unit
+
+            def number(state: State, attribute: str) -> float | None:
+                return _celsius(state.attributes.get(attribute), unit) if self._available(state) else None
+
+            def outside(state: State) -> float | None:
+                if not self._available(state):
+                    return None
+                if config.get(CONF_OUTDOOR_TEMP):
+                    return _celsius(state.state, state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
+                return _celsius(state.attributes.get("temperature"),
+                                state.attributes.get("temperature_unit") or self.hass.config.units.temperature_unit)
+
+            def heat(state: State) -> float | None:
+                value = self._demand_from(state)
+                return None if value is None else float(value)
+
+            demand = signal_from(states.get(demand_id, []), heat)
+            indoor = signal_from(states.get(climate_id, []), lambda s: number(s, ATTR_CURRENT_TEMPERATURE))
+            changed = self.history.fill_from(
+                now, demand, [row for row in indoor if row[1] is not None])
+            if relearn and (since is None or since < now - timedelta(days=1)):
+                live = self._heating_demand(self._climate_state())
+                model, accuracy, outlook = await self.hass.async_add_executor_job(partial(
+                    replay, max(start, since) if since else start, dt_util.utcnow(), self.time_zone,
+                    indoor=indoor, demand=demand,
+                    outdoor=signal_from(states.get(outdoor_id, []), outside),
+                    target=signal_from(states.get(climate_id, []),
+                                       lambda s: number(s, ATTR_TEMPERATURE) if s.state != "off" else None),
+                    modulating=not isinstance(live, bool),
+                ))
+                if accuracy.sample_count > self.forecast_accuracy.sample_count:
+                    self.thermal_model, self.forecast_accuracy = model, accuracy
+                    for day, slots in outlook.outlooks.items():
+                        self.history.outlooks[day] = slots | self.history.outlooks.get(day, {})
+                    self._preview_cache = None
+                    changed = True
+                    _LOGGER.info("Learned from the last %d days of history: %d windows, %d scores",
+                                 HISTORY_DAYS, model.sample_count, accuracy.sample_count)
+        except Exception:
+            _LOGGER.warning("Could not read past heating from Home Assistant's history", exc_info=True)
+            return
+        if changed and not self._shutting_down:
+            self._learning_dirty = True
+            await self.async_refresh()
+
     async def _async_temperature_forecast(
         self, now: datetime, state: ControllerState, climate: State | None,
-        occupied: bool, schedule_high: bool, journey_home: bool, preheat_ready: bool,
-        *, observe: bool = True, issue_accuracy: bool = True, smart_target=None,
+        occupied: bool, period: str, journey_home: bool, preheat_ready: bool,
+        *, smart_target=None,
     ) -> dict:
         """Publish a conditional forecast without allowing weather failures to stop control."""
         config = self.config
         unit = (state.temperature_capabilities.unit if state.temperature_capabilities
                 else self.hass.config.units.temperature_unit)
         indoor = _celsius(state.current_temperature, unit)
-        outside_state = self.hass.states.get(config[CONF_OUTDOOR_TEMP])
-        outside = (_celsius(outside_state.state, outside_state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
-                   if outside_state else None)
-        if climate is not None and now - climate.last_reported > timedelta(hours=2):
+        if climate is not None and now - climate.last_reported > _SENSOR_MAX_AGE:
             indoor = None
-        if outside_state is not None and now - outside_state.last_reported > timedelta(hours=2):
-            outside = None
         activity = self._heating_demand(climate)
-        # Score the actual sensor report, not a held value re-labelled as a new reading.
-        accuracy_changed = observe and self.forecast_accuracy.observe(
-            climate.last_reported if climate is not None else now, indoor
-        )
-        # Learn independently of the forecast service's availability, using the
-        # observed thermostat setpoint rather than a command awaiting acknowledgement.
-        observed_target = (_celsius(climate.attributes.get(ATTR_TEMPERATURE), unit)
-                           if climate is not None and climate.state != "off" else None)
-        model_changed = observe and self.thermal_model.observe(
-            now, indoor, outside, activity, target_temperature=observed_target
-        )
-        if model_changed or accuracy_changed:
-            self._copy_learning_state()
-            try:
-                await self.store.async_save(self.persistent_state)
-            except Exception:
-                _LOGGER.warning("Unable to persist thermal learning", exc_info=True)
         base = {"forecast": [], "temperature_unit": unit, "confidence": "learning",
                 "forecast_accuracy": self.forecast_accuracy.metrics()}
         if indoor is None:
-            return base | {"reason": "Thermostat temperature is unavailable or has not reported for over two hours"}
+            return base | {"reason": "The thermostat isn't reporting a room temperature"}
         if self.settings.active_hvac_mode not in ("heat", "auto"):
             return base | {"reason": "Temperature forecasting requires a heating HVAC mode"}
         try:
             inputs = await self.forecast_inputs.async_load(
-                now, config[CONF_WEATHER], config[CONF_OUTDOOR_TEMP], config[CONF_SCHEDULE]
+                now, config[CONF_WEATHER], config.get(CONF_OUTDOOR_TEMP)
             )
             if not inputs.available:
                 return base | {"reason": inputs.reason}
@@ -1762,23 +1856,27 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             blast_until = self.persistent_state.blast_until
             override = self.persistent_state.manual_override_target
             override_valid = True
+            night_temperature = self.smart_settings()["night_temperature"]
 
             def target(at: datetime) -> float | None:
                 nonlocal override_valid
-                if self.controller_mode == "away":
+                boosting = blast_until is not None and at < blast_until
+                if self.controller_mode == "away" and not boosting:
                     return _celsius(settings.eco_temperature, unit)
-                high = inputs.schedule_high(at)
+                now_period = self._period(at)
+                high = now_period == "comfort"
                 ready = journey_home and (state.preheat_start_time is None and preheat_ready
                                          or state.preheat_start_time is not None
                                          and at >= state.preheat_start_time)
                 home = occupied or (state.arrival_time is not None and at >= state.arrival_time)
                 # Manual overrides end at the first policy transition and do not recur.
-                if (high, ready, home) != (schedule_high, preheat_ready, occupied):
+                if (now_period, ready, home) != (period, preheat_ready, occupied):
                     override_valid = False
                 result = evaluate_policy(ControlInputs(
                     thermostat_available=True,
                     auto_mode=self.persistent_state.auto_mode,
-                    blast_active=blast_until is not None and at < blast_until,
+                    blast_active=boosting, blast_target=self.persistent_state.blast_target,
+                    night=now_period == "night", night_temperature=night_temperature,
                     manual_override_target=override if override_valid else None,
                     occupied=home, schedule_high=high, journey_home=journey_home,
                     preheat_ready=ready, current_temperature=None,
@@ -1802,27 +1900,18 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             prediction = self.thermal_model.forecast(now, indoor, inputs.outdoor_temperature, target)
             self._cost_forecast = [{"datetime": point.at.isoformat(), "heating_demand_percent": point.demand * 100}
                                    for point in prediction.points]
-            if config.get(CONF_GAS_RATE) and config.get(CONF_GAS_CONSUMPTION):
-                # Tomorrow means the complete local calendar day, including DST changes.
-                zone = dt_util.get_time_zone(self.hass.config.time_zone)
-                local = now.astimezone(zone)
-                end = (local + timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
-                end_utc = end.astimezone(now.tzinfo)
-                hours = math.ceil((end_utc - now).total_seconds() / 300) / 12
-                override_valid = True
-                try:
-                    extended = self.thermal_model.forecast(now, indoor, inputs.outdoor_temperature, target, hours=hours)
-                    self._cost_forecast = [{"datetime": point.at.isoformat(), "heating_demand_percent": point.demand * 100}
-                                           for point in extended.points]
-                except ValueError:
-                    # Preserve the valid 24h chart; a partial tomorrow must not look like a daily total.
-                    pass
-            if issue_accuracy and self.forecast_accuracy.issue(now, prediction.points):
-                self._copy_learning_state()
-                try:
-                    await self.store.async_save(self.persistent_state)
-                except Exception:
-                    _LOGGER.warning("Unable to persist forecast accuracy", exc_info=True)
+            # Tomorrow means the complete local calendar day, including DST changes.
+            end = (now.astimezone(self.time_zone) + timedelta(days=2)).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            hours = math.ceil((end.astimezone(now.tzinfo) - now).total_seconds() / 300) / 12
+            override_valid = True
+            try:
+                extended = self.thermal_model.forecast(now, indoor, inputs.outdoor_temperature, target, hours=hours)
+                self._cost_forecast = [{"datetime": point.at.isoformat(), "heating_demand_percent": point.demand * 100}
+                                       for point in extended.points]
+            except ValueError:
+                # Preserve the valid 24h chart; a partial tomorrow must not look like a daily total.
+                pass
             def native(value: float | None) -> float | None:
                 return (round(TemperatureConverter.convert(value, "°C", unit), 2)
                         if value is not None else None)
@@ -1870,7 +1959,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self, climate: State | None, desired_mode: str | None, desired_target: float | None
     ) -> None:
         """Apply policy intent in mode-then-temperature order."""
-        if not self.persistent_state.auto_mode and desired_mode is not None:
+        if not self.persistent_state.auto_mode and desired_mode is not None and not self.blast_active():
             desired_mode, desired_target = HVACMode.OFF, None
         priority = self._smart_input_signature(include_climate=False)
         self._command_error = None
@@ -1902,7 +1991,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             except HomeAssistantError as err:
                 self._retire_command_record(self._hvac_command_records, mode_record)
                 _LOGGER.error("Failed setting HVAC mode for %s: %s", entity_id, err)
-                self._command_error = "The thermostat did not accept its heating mode. The existing schedule will retry."
+                self._command_error = "The thermostat did not accept its heating mode. It will be sent again."
                 return
             except BaseException:
                 self._retire_command_record(self._hvac_command_records, mode_record)
@@ -1954,7 +2043,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         except HomeAssistantError as err:
             self._retire_command_record(self._target_command_records, target_record)
             _LOGGER.error("Failed setting target temperature for %s: %s", entity_id, err)
-            self._command_error = "The thermostat did not accept its target temperature. The existing schedule will retry."
+            self._command_error = "The thermostat did not accept its target temperature. It will be sent again."
         except BaseException:
             self._retire_command_record(self._target_command_records, target_record)
             raise
@@ -1975,6 +2064,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self.persistent_state.away_selected_at = dt_util.utcnow() if mode == "away" else None
         self._set_manual_override(None, None)
         self.persistent_state.blast_until = None
+        self.persistent_state.blast_target = None
+        self._warming_for = None
         if mode == "away":
             for person in self.config[CONF_PERSONS]:
                 self._away_observe_person(person, self.hass.states.get(person))
@@ -1982,28 +2073,48 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._override_dirty = False
         await self.async_refresh()
 
-    async def async_start_blast(self) -> bool:
-        """Start or restart the fixed-duration heat blast."""
-        if self.controller_mode != "auto":
-            return False
+    async def async_start_blast(self, minutes: float = HEAT_BLAST_MINUTES) -> None:
+        """Heat to one degree above comfort, or above the room if that is warmer.
+
+        Works in every mode. When it ends, the mode it interrupted carries on.
+        """
+        if (isinstance(minutes, bool) or not isinstance(minutes, (int, float))
+                or not MIN_BOOST_MINUTES <= minutes <= MAX_BOOST_MINUTES):
+            raise HomeAssistantError(
+                f"A boost lasts between {MIN_BOOST_MINUTES} and {MAX_BOOST_MINUTES} minutes")
+        climate = self._climate_state()
+        if not self._available(climate) or climate is None:
+            raise HomeAssistantError("The thermostat isn't available")
         self._set_manual_override(None, None)
-        self.persistent_state.blast_until = dt_util.utcnow() + timedelta(minutes=HEAT_BLAST_MINUTES)
+        self.persistent_state.blast_until = dt_util.utcnow() + timedelta(minutes=minutes)
+        self.persistent_state.blast_target = self._boost_target(climate)
         await self.store.async_save(self.persistent_state)
         self._override_dirty = False
         await self.async_refresh()
-        return True
+
+    async def async_stop_blast(self) -> None:
+        """End a boost now and go back to what the mode asks for."""
+        self.persistent_state.blast_until = None
+        self.persistent_state.blast_target = None
+        await self.store.async_save(self.persistent_state)
+        await self.async_refresh()
+
+    def _boost_target(self, climate: State) -> float:
+        """One degree up, on the thermostat's own scale and within its limits."""
+        comfort = self.settings.high_temperature
+        cap = _temperature_capabilities(climate, self.hass.config.units.temperature_unit)
+        if cap is None:
+            return comfort
+        room = _finite_float(climate.attributes.get(ATTR_CURRENT_TEMPERATURE))
+        rise = BOOST_RISE_C * (2 if cap.unit == UnitOfTemperature.FAHRENHEIT else 1)
+        target = max(comfort, room if room is not None else comfort) + rise
+        if cap.step:
+            target = cap.minimum + math.ceil((target - cap.minimum) / cap.step - 1e-9) * cap.step
+        return round(max(comfort, min(target, cap.maximum)), 6)
 
     async def async_reset_learning(self) -> None:
         """Clear the learned model and immediately re-evaluate."""
-        self.persistent_state.learned_rate = None
-        self.persistent_state.learned_sample_count = 0
-        self.heating_cost_model = HeatingCostModel()
-        self.thermal_model = ThermalForecaster()
-        self.forecast_accuracy = ForecastAccuracyTracker()
-        self.persistent_state.smart_control_enabled = False
-        self._smart_healthy_since = None
-        self._preview_cache = None
-        self._copy_learning_state()
+        self._forget_learning()
         await self.store.async_save(self.persistent_state)
         await self.async_refresh()
 

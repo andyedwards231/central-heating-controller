@@ -1,4 +1,5 @@
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -60,70 +61,33 @@ def test_localization_files_are_complete_and_equal() -> None:
     assert strings == english
 
 
-def test_readme_documents_copy_ready_operation_and_safety() -> None:
+def test_manifest_loads_what_the_screen_needs() -> None:
+    manifest = json.loads((INTEGRATION_DIR / "manifest.json").read_text())
+    assert {"frontend", "http", "panel_custom", "websocket_api"} <= set(manifest["dependencies"])
+    assert "recorder" in manifest["after_dependencies"]
+    for name in ("panel.js", "figtree.woff2", "figtree-LICENSE.txt"):
+        assert (INTEGRATION_DIR / "frontend" / name).stat().st_size
+
+
+def test_readme_covers_every_setting_status_and_action() -> None:
     readme = Path("README.md").read_text()
-    normalized = " ".join(readme.casefold().split())
+    for heading in ("Installation", "Upgrading from 1.x", "Setup", "Comfort times", "Boost", "Learning and early start",
+                    "Gas costs", "Setting the thermostat by hand", "Troubleshooting", "Removal"):
+        assert re.search(rf"^##+ {re.escape(heading)}$", readme, re.MULTILINE), heading
+    strings = json.loads((INTEGRATION_DIR / "strings.json").read_text())
+    settings = strings["options"]["step"]["init"]["data"] | strings["options"]["step"]["settings"]["data"]
+    services = re.findall(r"^(\w+):$", (INTEGRATION_DIR / "services.yaml").read_text(), re.MULTILINE)
+    assert services == ["boost", "stop_boost", "set_comfort_times"]
+    for name in [*settings, *strings["entity"]["sensor"]["status"]["state"],
+                 *(f"central_heating_controller.{service}" for service in services)]:
+        assert f"`{name}`" in readme, name
+    assert "does not replace frost protection or manufacturer safety systems" in " ".join(readme.split())
+    assert "schedule_entity" not in readme
 
-    for heading in (
-        "Installation",
-        "Schedule Helper",
-        "Setup",
-        "Statuses",
-        "Heat Blast",
-        "Manual Override",
-        "Adaptive Pre-heating",
-        "Troubleshooting",
-        "Removal",
-    ):
-        assert f"## {heading}".casefold() in normalized
 
-    for required_text in (
-        "Copy `custom_components/central_heating_controller` into `<config>/custom_components/`.",
-        "Restart Home Assistant.",
-        "Settings → Devices & services → Add integration",
-        "Search for Central Heating Controller.",
-        "On = high",
-        "Off = low",
-        "climate_entity",
-        "person_entities",
-        "home_zone_entity",
-        "schedule_entity",
-        "destination_entity",
-        "arrival_time_entity",
-        "active_hvac_mode",
-        "high_temperature",
-        "low_temperature",
-        "eco_temperature",
-        "fallback_warmup_minutes",
-        "maximum_warmup_minutes",
-        "destination_home_value",
-        "high",
-        "low",
-        "pre_heating",
-        "away",
-        "off",
-        "heat_blast",
-        "manual_override",
-        "unavailable",
-        "switch.central_heating_controller_auto_mode",
-        "button.central_heating_controller_heat_blast",
-        "sensor.central_heating_controller_status",
-        "sensor.central_heating_controller_effective_target_temperature",
-        "sensor.central_heating_controller_learned_heating_rate",
-        "sensor.central_heating_controller_preheat_start_time",
-        "destination matching",
-        "configured ETA entity that is missing disables preheat",
-        "past, or missing ETA blocks pre-heating",
-        "same thermal model",
-        "gas cost learning is optional and separate from heating readiness",
-        "reset learning",
-        "destination changes",
-        "manual override clears",
-        "unavailable fallbacks",
-        "logs",
-        "diagnostics",
-        "repairs",
-        "safe removal",
-        "does not replace frost protection or manufacturer safety systems",
-    ):
-        assert required_text.casefold() in normalized
+def test_no_trace_of_the_schedule_helper_is_left() -> None:
+    """Only the upgrade still knows the old settings, to remove them."""
+    for path in INTEGRATION_DIR.rglob("*"):
+        if path.suffix in {".py", ".json", ".yaml", ".js"} and path.name not in {"__init__.py", "const.py"}:
+            text = path.read_text()
+            assert "schedule_entity" not in text and "schedule.get_schedule" not in text, path

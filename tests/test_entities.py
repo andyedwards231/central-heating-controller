@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import voluptuous as vol
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.components.climate import ClimateEntityFeature
@@ -41,10 +42,10 @@ from custom_components.central_heating_controller.const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     DOMAIN,
 )
 from custom_components.central_heating_controller.models import ControllerStatus, PersistentState
+from tests.conftest import set_period
 
 ENTITY_KEYS = (
     "auto_mode",
@@ -66,12 +67,12 @@ def _entry() -> MockConfigEntry:
     """Return a fully configured controller entry."""
     return MockConfigEntry(
         domain=DOMAIN,
+        version=2,
         title="Central Heating Controller",
         data={
             CONF_CLIMATE: "climate.hallway",
             CONF_PERSONS: ["person.andy"],
             CONF_HOME_ZONE: "zone.home",
-            CONF_SCHEDULE: "schedule.heating",
             CONF_DESTINATION: "sensor.destination",
             CONF_ARRIVAL_TIME: "sensor.eta",
         },
@@ -124,7 +125,7 @@ def _set_states(
         },
     )
     hass.states.async_set("person.andy", "home", {"latitude": 51.5, "longitude": -0.1})
-    hass.states.async_set("schedule.heating", "off")
+    set_period(hass, "daytime")
     hass.states.async_set("sensor.destination", "work")
     hass.states.async_set("sensor.eta", "unknown")
 
@@ -244,21 +245,23 @@ async def test_entities_share_one_service_device_and_stable_unique_ids(hass, con
     assert device.entry_type is dr.DeviceEntryType.SERVICE
 
 
-async def test_intelligent_control_entities_match_dashboard_ids_and_start_in_preview(hass, controller):
+async def test_early_start_switch_waits_for_learning_and_can_be_turned_off(hass, controller):
     entry, _ = controller
     readiness_id = _entity_id(hass, entry, "sensor", "smart_heating_readiness")
     control_id = _entity_id(hass, entry, "switch", "smart_heating_control")
     assert readiness_id == "sensor.central_heating_controller_smart_heating_readiness"
     assert control_id == "switch.central_heating_controller_smart_heating_control"
-    assert hass.states.get(control_id).state == "off"
+    assert hass.states.get(control_id).state == "on"
     readiness = hass.states.get(readiness_id)
     assert readiness.state == "learning"
     assert readiness.attributes["ready"] is False
-    assert readiness.attributes["control_state"] == "preview"
+    assert readiness.attributes["control_state"] == "fallback"
     assert readiness.attributes["checks"]
-    with pytest.raises(HomeAssistantError, match="not ready"):
-        await hass.services.async_call("switch", "turn_on", {"entity_id": control_id}, blocking=True)
+    await hass.services.async_call("switch", "turn_off", {"entity_id": control_id}, blocking=True)
     assert hass.states.get(control_id).state == "off"
+    assert hass.states.get(readiness_id).attributes["control_state"] == "preview"
+    await hass.services.async_call("switch", "turn_on", {"entity_id": control_id}, blocking=True)
+    assert hass.states.get(control_id).state == "on"
 
 
 async def test_entity_states_availability_classes_units_and_attributes(hass, controller) -> None:
@@ -291,9 +294,9 @@ async def test_entity_states_availability_classes_units_and_attributes(hass, con
     assert status.state == ControllerStatus.LOW
     assert status.attributes[ATTR_DEVICE_CLASS] == SensorDeviceClass.ENUM
     assert status.attributes[ATTR_OPTIONS] == [item.value for item in ControllerStatus]
-    assert status.attributes["reason"] == "schedule_off_or_unavailable"
+    assert status.attributes["reason"] == "daytime"
     assert status.attributes["climate_entity"] == "climate.hallway"
-    assert status.attributes["schedule_entity"] == "schedule.heating"
+    assert "schedule_entity" not in status.attributes
     assert status.attributes["current_temperature"] == 16.0
     assert status.attributes["effective_target_temperature"] == 17.0
     assert status.attributes["current_heating_demand_percent"] == 0.0
@@ -322,52 +325,68 @@ async def test_entity_states_availability_classes_units_and_attributes(hass, con
     )
 
 
-async def test_controller_mode_select_and_smart_schedule_service(hass, controller) -> None:
-    """Mode selection and the schedule service reach the owning coordinator."""
+async def test_mode_select_boost_and_comfort_time_services(hass, controller) -> None:
+    """The mode selector and each action reach the controller they name."""
     entry, coordinator = controller
     mode_entity = _entity_id(hass, entry, "select", "controller_mode")
-    set_mode = AsyncMock()
-    coordinator.async_set_controller_mode = set_mode
+    coordinator.async_set_controller_mode = AsyncMock()
     await hass.services.async_call("select", "select_option", {
         "entity_id": mode_entity, "option": "away"
     }, blocking=True)
-    set_mode.assert_awaited_once_with("away")
+    coordinator.async_set_controller_mode.assert_awaited_once_with("away")
 
-    update = AsyncMock()
-    coordinator.async_update_smart_schedule = update
-    payload = {
-        "enabled": True,
+    coordinator.async_start_blast = AsyncMock()
+    await hass.services.async_call(DOMAIN, "boost", {"minutes": 30}, blocking=True)
+    await hass.services.async_call(DOMAIN, "boost", {"entity_id": mode_entity}, blocking=True)
+    assert [call.args for call in coordinator.async_start_blast.await_args_list] == [(30,), (60,)]
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(DOMAIN, "boost", {"minutes": 0}, blocking=True)
+
+    coordinator.async_update_comfort_times = AsyncMock()
+    changes = {
         "weekly_schedule": {"monday": [{"start": "06:30", "end": "08:00"}]},
-        "night_start": "23:00",
-        "night_end": "07:00",
-        "night_temperature": 16.0,
-        "daytime_drop": 2.0,
+        "night_start": "23:00", "night_end": "07:00", "night_temperature": 16.0,
     }
-    await hass.services.async_call(
-        DOMAIN,
-        "set_smart_schedule",
-        {"entity_id": mode_entity, **payload},
-        blocking=True,
-    )
-    update.assert_awaited_once_with(payload)
+    await hass.services.async_call(DOMAIN, "set_comfort_times", changes, blocking=True)
+    coordinator.async_update_comfort_times.assert_awaited_once_with(changes)
 
     with pytest.raises(HomeAssistantError, match="entity_id must identify"):
         await hass.services.async_call(
-            DOMAIN,
-            "set_smart_schedule",
-            {"entity_id": "sensor.not_a_controller", **payload},
-            blocking=True,
+            DOMAIN, "set_comfort_times",
+            {"entity_id": "sensor.not_a_controller", **changes}, blocking=True,
         )
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     with pytest.raises(HomeAssistantError, match="not loaded"):
-        await hass.services.async_call(
-            DOMAIN,
-            "set_smart_schedule",
-            {"entity_id": mode_entity, **payload},
-            blocking=True,
-        )
+        await hass.services.async_call(DOMAIN, "boost", {}, blocking=True)
 
+
+async def test_comfort_times_are_checked_before_they_are_saved(hass, controller) -> None:
+    """A bad change is refused in plain words and leaves the settings alone."""
+    entry, coordinator = controller
+    week = {"monday": [{"start": "06:30", "end": "08:00"}]}
+    await coordinator.async_update_comfort_times(
+        {"weekly_schedule": week, "night_temperature": 15.5, "comfort_temperature": 21.0})
+    before = dict(entry.options)
+    assert json.loads(before["smart_comfort_schedule"]) == week
+    assert before["smart_night_temperature"] == 15.5
+    assert before[CONF_HIGH_TEMP] == 21.0
+
+    for changes, message in (
+        ({"weekly_schedule": {"monday": [{"start": "18:00", "end": "17:00"}]}}, "can't overlap"),
+        ({"weekly_schedule": {"monday": [{"start": "06:00", "end": "08:00"},
+                                         {"start": "07:00", "end": "09:00"}]}}, "can't overlap"),
+        ({"weekly_schedule": {"someday": []}}, "can't overlap"),
+        ({"night_start": "7:00"}, "different start and end"),
+        ({"night_start": "07:00", "night_end": "07:00"}, "different start and end"),
+        ({"night_temperature": 22.0}, "Night can't be warmer than comfort"),
+        ({"comfort_temperature": 16.0}, "Comfort can't be cooler than daytime"),
+        ({"daytime_temperature": 60.0}, "can't be set to that temperature"),
+        ({"daytime_temperature": 17.3}, "can't be set that finely"),
+    ):
+        with pytest.raises(HomeAssistantError, match=message):
+            await coordinator.async_update_comfort_times(changes)
+        assert dict(entry.options) == before
 
 
 async def test_temperature_numbers_allow_thermostat_to_omit_target_step(
@@ -504,6 +523,10 @@ async def test_auto_and_heat_blast_services(hass, controller) -> None:
     assert hass.states.get(blast_entity).state != "unavailable"
 
     await hass.services.async_call("button", "press", {"entity_id": blast_entity}, blocking=True)
+    await hass.async_block_till_done()
+    assert hass.states.get(status_entity).state == ControllerStatus.HEAT_BLAST
+
+    await hass.services.async_call(DOMAIN, "stop_boost", {}, blocking=True)
     await hass.async_block_till_done()
     assert coordinator.persistent_state.blast_until is None
     assert hass.states.get(status_entity).state == ControllerStatus.OFF

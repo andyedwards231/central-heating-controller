@@ -7,15 +7,17 @@ def evaluate_policy(inputs: ControlInputs) -> ControlResult:
     """Evaluate an input snapshot according to strict controller priority."""
     if not inputs.thermostat_available:
         return ControlResult(ControllerStatus.UNAVAILABLE, None, None, "thermostat_unavailable")
-    if not inputs.auto_mode:
-        return ControlResult(ControllerStatus.OFF, None, "off", "auto_mode_off")
     if inputs.blast_active:
+        # A boost is an explicit, timed request, so it works in every mode and
+        # hands back to that mode when it ends.
         return ControlResult(
             ControllerStatus.HEAT_BLAST,
-            inputs.high_temperature,
+            inputs.blast_target if inputs.blast_target is not None else inputs.high_temperature,
             inputs.active_hvac_mode,
             "blast_active",
         )
+    if not inputs.auto_mode:
+        return ControlResult(ControllerStatus.OFF, None, "off", "auto_mode_off")
     if inputs.manual_override_target is not None:
         return ControlResult(
             ControllerStatus.MANUAL_OVERRIDE,
@@ -42,11 +44,18 @@ def evaluate_policy(inputs: ControlInputs) -> ControlResult:
             ControllerStatus.HIGH,
             inputs.high_temperature,
             inputs.active_hvac_mode,
-            "schedule_on",
+            "comfort_time",
+        )
+    if inputs.night and inputs.night_temperature is not None:
+        return ControlResult(
+            ControllerStatus.LOW,
+            inputs.night_temperature,
+            inputs.active_hvac_mode,
+            "night",
         )
     return ControlResult(
         ControllerStatus.LOW,
         inputs.low_temperature,
         inputs.active_hvac_mode,
-        "schedule_off_or_unavailable",
+        "daytime",
     )

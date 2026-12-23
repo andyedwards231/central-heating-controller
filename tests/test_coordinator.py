@@ -12,6 +12,7 @@ from homeassistant.const import ATTR_LATITUDE, ATTR_LONGITUDE, STATE_UNAVAILABLE
 from homeassistant.core import Context, CoreState, EVENT_HOMEASSISTANT_STARTED
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
 
 from custom_components.central_heating_controller import (
     async_remove_entry,
@@ -32,7 +33,6 @@ from custom_components.central_heating_controller.const import (
     CONF_LOW_TEMP,
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     DOMAIN,
     OPT_RESET_LEARNING_REQUESTED,
 )
@@ -43,6 +43,7 @@ from custom_components.central_heating_controller.models import (
     PersistentState,
 )
 from custom_components.central_heating_controller.storage import ControllerStore
+from tests.conftest import set_period
 
 
 NOW = datetime(2026, 6, 28, 17, 0, tzinfo=timezone.utc)
@@ -69,11 +70,11 @@ def _entry(*, data: dict | None = None, options: dict | None = None) -> MockConf
     """Return a fully configured test entry."""
     return MockConfigEntry(
         domain=DOMAIN,
+        version=2,
         data={
             CONF_CLIMATE: "climate.hallway",
             CONF_PERSONS: ["person.andy", "person.alex"],
             CONF_HOME_ZONE: "zone.home",
-            CONF_SCHEDULE: "schedule.heating",
             CONF_DESTINATION: "sensor.destination",
             CONF_ARRIVAL_TIME: "sensor.eta",
         }
@@ -105,7 +106,7 @@ def _set_baseline_states(hass) -> None:
     )
     hass.states.async_set("person.andy", "home", {ATTR_LATITUDE: 51.5, ATTR_LONGITUDE: -0.1})
     hass.states.async_set("person.alex", "not_home")
-    hass.states.async_set("schedule.heating", "off")
+    set_period(hass, "daytime")
     hass.states.async_set("sensor.destination", "work")
     hass.states.async_set("sensor.eta", "unknown")
 
@@ -154,8 +155,10 @@ async def test_storage_round_trip_serializes_only_persistent_fields(hass) -> Non
     assert save.await_args.args[0] == {
         "forced_away": False, "away_seen_absent": [], "away_selected_at": None,
         "auto_mode": False,
-        "smart_control_enabled": False,
+        "early_start": True,
+        "early_start_proven": False,
         "blast_until": "2026-06-28T17:00:00+00:00",
+        "blast_target": None,
         "manual_override_target": 18.5,
         "manual_override_fingerprint": [True, None, "home", 17.0],
         "learned_rate": 1.25,
@@ -163,6 +166,8 @@ async def test_storage_round_trip_serializes_only_persistent_fields(hass) -> Non
         "thermal_model": {},
         "forecast_accuracy": {},
         "heating_cost": {},
+        "history": {},
+        "learning_since": None,
     }
     assert "pending_target" not in save.await_args.args[0]
 
@@ -249,7 +254,7 @@ async def test_storage_logs_safe_corruption_context(hass, caplog) -> None:
 async def test_occupied_schedule_high_commands_mode_then_temperature(hass) -> None:
     """An occupied schedule-high snapshot commands exact climate services in order."""
     _set_baseline_states(hass)
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
 
     coordinator, _ = await _setup_coordinator(hass)
 
@@ -265,25 +270,25 @@ async def test_occupied_schedule_high_commands_mode_then_temperature(hass) -> No
 
 
 @pytest.mark.parametrize(
-    ("person_state", "schedule_state", "destination", "eta", "expected"),
+    ("person_state", "period", "destination", "eta", "expected"),
     [
-        ("home", "off", "work", "unknown", ControllerStatus.LOW),
-        ("not_home", "on", "work", "unknown", ControllerStatus.AWAY),
-        ("not_home", "on", "home", "2026-06-28T19:00:00+00:00", ControllerStatus.AWAY),
-        ("not_home", "on", "home", "2026-06-28T17:30:00+00:00", ControllerStatus.PREHEATING),
-        ("not_home", "on", "home", "malformed", ControllerStatus.AWAY),
-        ("not_home", "on", "work", "malformed", ControllerStatus.AWAY),
-        ("home", STATE_UNAVAILABLE, "work", "unknown", ControllerStatus.LOW),
+        ("home", "daytime", "work", "unknown", ControllerStatus.LOW),
+        ("not_home", "comfort", "work", "unknown", ControllerStatus.AWAY),
+        ("not_home", "comfort", "home", "2026-06-28T19:00:00+00:00", ControllerStatus.AWAY),
+        ("not_home", "comfort", "home", "2026-06-28T17:30:00+00:00", ControllerStatus.PREHEATING),
+        ("not_home", "comfort", "home", "malformed", ControllerStatus.AWAY),
+        ("not_home", "comfort", "work", "malformed", ControllerStatus.AWAY),
+        ("home", "night", "work", "unknown", ControllerStatus.LOW),
     ],
 )
 async def test_snapshot_policy_states(
-    hass, person_state, schedule_state, destination, eta, expected
+    hass, person_state, period, destination, eta, expected
 ) -> None:
     """Snapshot inputs produce low, away, and timed travel policy states."""
     _set_baseline_states(hass)
     hass.states.async_set("person.andy", person_state)
     hass.states.async_set("person.alex", STATE_UNKNOWN)
-    hass.states.async_set("schedule.heating", schedule_state)
+    set_period(hass, period)
     hass.states.async_set("sensor.destination", destination)
     hass.states.async_set("sensor.eta", eta)
 
@@ -337,7 +342,6 @@ async def test_unavailable_climate_publishes_without_commands(hass) -> None:
     [
         (("zone.home",), "work", "work", ControllerStatus.HIGH),
         (("person.andy", "person.alex"), "work", "work", ControllerStatus.HIGH),
-        (("schedule.heating",), "home", "work", ControllerStatus.LOW),
         (("sensor.destination",), "work", "home", ControllerStatus.AWAY),
     ],
 )
@@ -346,7 +350,7 @@ async def test_missing_input_fallbacks(
 ) -> None:
     """Missing inputs use the precise conservative control fallback."""
     _set_baseline_states(hass)
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
     hass.states.async_set("person.andy", person_state)
     hass.states.async_set("person.alex", STATE_UNKNOWN)
     hass.states.async_set("sensor.destination", destination)
@@ -377,7 +381,6 @@ async def test_missing_entity_issues_are_created_and_deleted_without_ids(hass) -
         "climate.hallway",
         "person.andy",
         "zone.home",
-        "schedule.heating",
         "sensor.destination",
         "sensor.eta",
     ):
@@ -389,7 +392,6 @@ async def test_missing_entity_issues_are_created_and_deleted_without_ids(hass) -
         CONF_CLIMATE,
         CONF_PERSONS,
         CONF_HOME_ZONE,
-        CONF_SCHEDULE,
         CONF_DESTINATION,
         CONF_ARRIVAL_TIME,
     }
@@ -481,7 +483,7 @@ async def test_configured_existing_invalid_arrival_blocks_preheat(
 async def test_empty_person_collection_is_conservatively_occupied_and_repaired(hass) -> None:
     """Legacy empty people config follows schedule and reports the broken input."""
     _set_baseline_states(hass)
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
     hass.states.async_set("sensor.destination", "work")
 
     coordinator, entry = await _setup_coordinator(hass, data={CONF_PERSONS: []})
@@ -498,37 +500,39 @@ async def test_empty_person_collection_is_conservatively_occupied_and_repaired(h
 async def test_restored_entity_event_resolves_issue_and_refreshes_policy(hass) -> None:
     """Restoring a subscribed input automatically repairs and re-evaluates."""
     _set_baseline_states(hass)
-    hass.states.async_remove("schedule.heating")
+    hass.states.async_remove("zone.home")
+    hass.states.async_set("person.andy", "work")
+    hass.states.async_set("person.alex", "work")
+    hass.states.async_set("sensor.destination", "work")
     coordinator, entry = await _setup_coordinator(hass)
     registry = ir.async_get(hass)
-    issue_id = f"{entry.entry_id}_{CONF_SCHEDULE}"
+    issue_id = f"{entry.entry_id}_{CONF_HOME_ZONE}"
     assert coordinator.data.status is ControllerStatus.LOW
     assert registry.async_get_issue(DOMAIN, issue_id) is not None
 
-    hass.states.async_set("schedule.heating", "on")
+    hass.states.async_set("zone.home", "0", {ATTR_LATITUDE: 51.5, ATTR_LONGITUDE: -0.1, "radius": 100})
     await hass.async_block_till_done()
 
-    assert coordinator.data.status is ControllerStatus.HIGH
+    assert coordinator.data.status is ControllerStatus.AWAY
     assert registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_reconfigured_entity_resolves_existing_issue(hass) -> None:
     """Pointing a broken config key at a valid entity removes its repair issue."""
     _set_baseline_states(hass)
-    hass.states.async_remove("schedule.heating")
-    hass.states.async_set("schedule.replacement", "on")
+    hass.states.async_remove("sensor.destination")
+    hass.states.async_set("sensor.replacement", "work")
     coordinator, entry = await _setup_coordinator(hass)
     registry = ir.async_get(hass)
-    issue_id = f"{entry.entry_id}_{CONF_SCHEDULE}"
+    issue_id = f"{entry.entry_id}_{CONF_DESTINATION}"
     assert registry.async_get_issue(DOMAIN, issue_id) is not None
 
     hass.config_entries.async_update_entry(
         entry,
-        options=dict(entry.options) | {CONF_SCHEDULE: "schedule.replacement"},
+        options=dict(entry.options) | {CONF_DESTINATION: "sensor.replacement"},
     )
     await coordinator.async_refresh()
 
-    assert coordinator.data.status is ControllerStatus.HIGH
     assert registry.async_get_issue(DOMAIN, issue_id) is None
 
 
@@ -539,7 +543,6 @@ async def test_entry_removal_deletes_all_repair_issues(hass) -> None:
         "climate.hallway",
         "person.andy",
         "zone.home",
-        "schedule.heating",
         "sensor.destination",
         "sensor.eta",
     ):
@@ -552,7 +555,6 @@ async def test_entry_removal_deletes_all_repair_issues(hass) -> None:
             CONF_CLIMATE,
             CONF_PERSONS,
             CONF_HOME_ZONE,
-            CONF_SCHEDULE,
             CONF_DESTINATION,
             CONF_ARRIVAL_TIME,
         )
@@ -617,24 +619,29 @@ async def test_service_failure_clears_pending_and_retries(hass, freezer) -> None
 
 
 async def test_blast_auto_and_expiry_actions(hass) -> None:
-    """Blast restarts, Auto-off rejects it, and an expired deadline is cleared."""
+    """A boost restarts, works with heating off, and clears itself when it ends."""
     _set_baseline_states(hass)
+    climate = hass.states.get("climate.hallway")
+    hass.states.async_set("climate.hallway", climate.state, dict(climate.attributes) | {
+        "min_temp": 5, "max_temp": 30, "target_temp_step": 0.5,
+        "supported_features": 1, "hvac_modes": ["off", "heat"]})
     coordinator, _ = await _setup_coordinator(hass)
 
     with patch(
         "custom_components.central_heating_controller.coordinator.dt_util.utcnow",
         return_value=NOW,
     ):
-        assert await coordinator.async_start_blast() is True
+        await coordinator.async_start_blast()
     first = coordinator.persistent_state.blast_until
     with patch(
         "custom_components.central_heating_controller.coordinator.dt_util.utcnow",
         return_value=NOW + timedelta(minutes=5),
     ):
-        assert await coordinator.async_start_blast() is True
+        await coordinator.async_start_blast()
         assert coordinator.persistent_state.blast_until > first
         await coordinator.async_refresh()
         assert coordinator.data.status is ControllerStatus.HEAT_BLAST
+        assert coordinator.data.result.target_temperature == 21.0
     with patch(
         "custom_components.central_heating_controller.coordinator.dt_util.utcnow",
         return_value=NOW + timedelta(hours=2),
@@ -644,7 +651,14 @@ async def test_blast_auto_and_expiry_actions(hass) -> None:
     assert coordinator.persistent_state.blast_until is None
     await coordinator.async_set_auto_mode(False)
     assert coordinator.data.status is ControllerStatus.OFF
-    assert await coordinator.async_start_blast() is False
+    await coordinator.async_start_blast(30)
+    assert coordinator.data.status is ControllerStatus.HEAT_BLAST
+    assert coordinator.data.result.hvac_mode == "heat"
+    await coordinator.async_stop_blast()
+    assert coordinator.data.status is ControllerStatus.OFF
+    for minutes in (0, 241, True, "60"):
+        with pytest.raises(HomeAssistantError):
+            await coordinator.async_start_blast(minutes)
 
 
 async def test_learning_accepts_sample_and_persists(hass, freezer) -> None:
@@ -709,8 +723,8 @@ async def test_shutdown_removes_all_state_listeners(hass) -> None:
         coordinator, _ = await _setup_coordinator(hass)
         await coordinator.async_shutdown()
 
-    assert track.call_count == 7
-    for unsub in unsubs[:7]:
+    assert track.call_count == 6
+    for unsub in unsubs[:6]:
         unsub.assert_called_once_with()
 
 
@@ -822,7 +836,7 @@ async def test_entry_setup_forwards_and_reload_listener_runs(hass) -> None:
     _set_baseline_states(hass)
     entry = _entry()
     entry.add_to_hass(hass)
-    coordinator = Mock(async_setup=AsyncMock(), async_shutdown=AsyncMock())
+    coordinator = Mock(async_setup=AsyncMock(), async_shutdown=AsyncMock(), async_catch_up=AsyncMock())
     forward = AsyncMock()
     reload_entry = AsyncMock()
 
@@ -915,7 +929,7 @@ async def test_changed_state_notifies_once_before_service_call(hass) -> None:
         events.append(("service", coordinator.data.status))
 
     hass.services.async_call.side_effect = service_call
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
 
     await coordinator.async_refresh()
 
@@ -951,7 +965,7 @@ async def test_unexpected_service_failure_notifies_failure_and_recovery(hass) ->
     remove_listener = coordinator.async_add_listener(
         lambda: observations.append((coordinator.data.status, coordinator.last_update_success))
     )
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
     hass.services.async_call.side_effect = RuntimeError("unexpected")
 
     await coordinator.async_refresh()
@@ -1011,7 +1025,7 @@ async def test_first_refresh_failure_cleans_state_subscriptions(hass) -> None:
     entry.add_to_hass(hass)
     coordinator = ControllerCoordinator(hass, entry)
     coordinator.store.async_load = AsyncMock(return_value=PersistentState())
-    unsubs = [Mock() for _ in range(7)]
+    unsubs = [Mock() for _ in range(6)]
 
     with (
         patch(
@@ -1036,7 +1050,7 @@ async def test_forward_failure_rolls_back_platforms_and_coordinator(hass) -> Non
     """Platform forwarding failure leaves an inert runtime without masking the error."""
     entry = _entry()
     entry.add_to_hass(hass)
-    coordinator = Mock(async_setup=AsyncMock(), async_shutdown=AsyncMock())
+    coordinator = Mock(async_setup=AsyncMock(), async_shutdown=AsyncMock(), async_catch_up=AsyncMock())
     forward = AsyncMock(side_effect=RuntimeError("forward failed"))
     unload = AsyncMock(return_value=True)
 
@@ -1105,7 +1119,7 @@ async def test_cancelled_refresh_does_not_suppress_next_changed_snapshot(hass) -
         await asyncio.Event().wait()
 
     hass.services.async_call.side_effect = blocked_service
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
     refresh = asyncio.create_task(coordinator.async_refresh())
     await service_started.wait()
     assert observations == [ControllerStatus.HIGH]
@@ -1115,7 +1129,7 @@ async def test_cancelled_refresh_does_not_suppress_next_changed_snapshot(hass) -
         await refresh
 
     hass.services.async_call.side_effect = None
-    hass.states.async_set("schedule.heating", "off")
+    set_period(hass, "daytime")
     await coordinator.async_refresh()
     remove_listener()
     assert observations == [ControllerStatus.HIGH, ControllerStatus.LOW]
@@ -1215,12 +1229,14 @@ async def test_external_target_creates_and_persists_manual_override(hass) -> Non
     _set_baseline_states(hass)
     _set_synchronised_climate(hass)
     coordinator, _ = await _setup_coordinator(hass)
+    # The setup clock is months behind the real one; keep the routine save out of it.
+    coordinator._history_saved_at = dt_util.utcnow()
     coordinator.store.async_save.reset_mock()
 
     _set_synchronised_climate(hass, 18.5)
     await hass.async_block_till_done()
 
-    expected = (True, False, False, False, 20.0, 17.0, 14.0, "heat")
+    expected = (True, "daytime", False, False, 20.0, 17.0, 14.0, "heat", 16.0)
     assert coordinator.data.status is ControllerStatus.MANUAL_OVERRIDE
     assert coordinator.persistent_state.manual_override_target == 18.5
     assert coordinator.persistent_state.manual_override_fingerprint == expected
@@ -1345,7 +1361,7 @@ async def test_policy_fingerprint_changes_clear_override(hass, change) -> None:
     else:
         coordinator = await _create_override(hass)
     if change == "schedule":
-        hass.states.async_set("schedule.heating", "on")
+        set_period(hass, "comfort")
     elif change == "occupancy":
         hass.states.async_set("person.andy", "work")
     elif change == "destination":
@@ -1413,13 +1429,14 @@ async def test_restart_restores_override_only_when_target_and_fingerprint_match(
     _set_synchronised_climate(hass, 18.0 if mismatch == "target" else 18.5)
     fingerprint = (
         True,
-        mismatch == "fingerprint",
+        "comfort" if mismatch == "fingerprint" else "daytime",
         False,
         False,
         20.0,
         17.0,
         14.0,
         "heat",
+        16.0,
     )
     state = PersistentState(
         manual_override_target=18.5,
@@ -1624,7 +1641,7 @@ async def test_superseded_target_and_mode_echoes_use_command_ledger(hass) -> Non
     )
     heat_context = next(context for service, _data, context in issued if service == "set_hvac_mode")
 
-    hass.states.async_set("schedule.heating", "on")
+    set_period(hass, "comfort")
     await coordinator.async_refresh()
     target_20_context = next(
         context
@@ -1734,12 +1751,15 @@ async def test_rapid_external_targets_reconcile_once_after_backlog(hass) -> None
 
 
 async def test_schedule_round_trip_still_clears_manual_override(hass) -> None:
-    """An off-on-off schedule backlog is a sticky policy transition."""
+    """A hand-set target lasts until the next comfort time, then stays cleared."""
     coordinator = await _create_override(hass)
-    hass.states.async_set("schedule.heating", "on")
-    hass.states.async_set("schedule.heating", "off")
-    await hass.async_block_till_done()
+    set_period(hass, "comfort")
+    await coordinator.async_refresh()
+    assert coordinator.persistent_state.manual_override_target is None
+    assert coordinator.data.status is ControllerStatus.HIGH
 
+    set_period(hass, "daytime")
+    await coordinator.async_refresh()
     assert coordinator.persistent_state.manual_override_target is None
     assert coordinator.data.status is ControllerStatus.LOW
 
@@ -1749,6 +1769,7 @@ async def test_override_save_failure_blocks_policy_until_durable_retry(hass) -> 
     _set_baseline_states(hass)
     _set_synchronised_climate(hass)
     coordinator, _ = await _setup_coordinator(hass)
+    coordinator._history_saved_at = dt_util.utcnow()
     coordinator.store.async_save.reset_mock()
     hass.services.async_call.reset_mock()
     attempts = 0
@@ -1864,13 +1885,13 @@ async def test_same_batch_override_action_respects_event_order(hass, external_la
 
     coordinator._async_classify_event = blocked_first
     if external_last:
-        hass.states.async_set("schedule.heating", "on")
+        hass.states.async_set("person.andy", "work")
         await first_started.wait()
         _set_synchronised_climate(hass, 19.0)
     else:
         _set_synchronised_climate(hass, 19.0)
         await first_started.wait()
-        hass.states.async_set("schedule.heating", "on")
+        hass.states.async_set("person.andy", "work")
     await asyncio.sleep(0)
     release_first.set()
     await hass.async_block_till_done()
@@ -1879,24 +1900,25 @@ async def test_same_batch_override_action_respects_event_order(hass, external_la
         assert coordinator.data.status is ControllerStatus.MANUAL_OVERRIDE
         assert coordinator.persistent_state.manual_override_target == 19.0
         assert coordinator.persistent_state.manual_override_fingerprint == (
-            True,
-            True,
+            False,
+            "daytime",
             False,
             False,
             20.0,
             17.0,
             14.0,
             "heat",
+            16.0,
         )
         hass.services.async_call.assert_not_awaited()
     else:
-        assert coordinator.data.status is ControllerStatus.HIGH
+        assert coordinator.data.status is ControllerStatus.AWAY
         assert coordinator.persistent_state.manual_override_target is None
         assert [
             call.args[2]["temperature"]
             for call in hass.services.async_call.await_args_list
             if call.args[1] == "set_temperature"
-        ] == [20.0]
+        ] == [14.0]
 
 
 async def test_user_context_same_as_live_command_value_is_external(hass) -> None:
@@ -1964,13 +1986,13 @@ async def test_transient_classification_failure_retries_accepted_event(hass) -> 
         retry_completed.set()
 
     coordinator._async_classify_event = fail_once
-    hass.states.async_set("schedule.heating", "on")
+    hass.states.async_set("person.andy", "work")
     await asyncio.wait_for(retry_completed.wait(), timeout=1)
     await hass.async_block_till_done()
 
     assert attempts == 2
     assert coordinator.persistent_state.manual_override_target is None
-    assert coordinator.data.status is ControllerStatus.HIGH
+    assert coordinator.data.status is ControllerStatus.AWAY
 
 
 async def test_permanent_classification_failure_is_bounded_during_shutdown(
@@ -1988,7 +2010,7 @@ async def test_permanent_classification_failure_is_bounded_during_shutdown(
         raise RuntimeError("permanent classification failure")
 
     coordinator._async_classify_event = always_fail
-    hass.states.async_set("schedule.heating", "on")
+    hass.states.async_set("person.andy", "work")
     shutdown = asyncio.create_task(coordinator.async_shutdown())
     try:
         await asyncio.wait_for(asyncio.shield(shutdown), timeout=0.15)
@@ -2023,7 +2045,7 @@ async def test_shutdown_restarts_failed_worker_to_drain_accepted_event(hass) -> 
         await original_classify(event)
 
     coordinator._async_classify_event = fail_first
-    hass.states.async_set("schedule.heating", "on")
+    hass.states.async_set("person.andy", "work")
     await first_started.wait()
     _set_synchronised_climate(hass, 19.0)
     await asyncio.sleep(0)
@@ -2051,7 +2073,7 @@ async def test_shutdown_drains_policy_clear_without_emitting_commands(hass) -> N
         await original_classify(event)
 
     coordinator._async_classify_event = blocked
-    hass.states.async_set("schedule.heating", "on")
+    hass.states.async_set("person.andy", "work")
     await first_started.wait()
     hass.services.async_call.reset_mock()
 

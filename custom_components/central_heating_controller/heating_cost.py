@@ -186,6 +186,12 @@ class HeatingCostModel:
             self._fit_cache = empty
             return empty
         slope = median(slopes)
+        # Fallback for boilers whose gas use does not follow demand in a neat
+        # line: gas above the idle level, shared over the hours of demand.
+        idle = median(y for x, y in zip(x_values, ys) if x <= 0.05)
+        warm = [(x * duration, (y - idle) * duration)
+                for (x, duration, _), y in zip(rows, ys) if x >= 0.10]
+        average = sum(gas for _, gas in warm) / sum(hours for hours, _ in warm)
         intercept = median(y - slope * x for x, y in zip(x_values, ys))
         residuals = [abs(y - (intercept + slope * x)) for x, y in zip(x_values, ys)]
         heating_residuals = [error for error, x in zip(residuals, x_values) if x >= 0.10]
@@ -195,17 +201,17 @@ class HeatingCostModel:
         empty["fit_median_absolute_error_kw"] = mae
         empty["heating_fit_median_absolute_error_kw"] = heating_mae
         empty["slope_mad_kw"] = slope_mad
-        if slope <= 0 or not 1 <= slope <= 200 or intercept < 0:
+        neat = (1 <= slope <= 200 and intercept >= 0
+                and mae <= max(1.0, slope * 0.35)
+                and heating_mae <= max(0.5, slope * 0.25)
+                and slope_mad <= max(1.0, slope * 0.5))
+        if not neat and not 1 <= average <= 200:
             empty["reason"] = "unstable_fit"
             self._fit_cache = empty
             return empty
-        if (mae > max(1.0, slope * 0.35)
-                or heating_mae > max(0.5, slope * 0.25)
-                or slope_mad > max(1.0, slope * 0.5)):
-            empty["reason"] = "unstable_fit"
-            self._fit_cache = empty
-            return empty
-        empty.update({"heat_kw": slope, "baseline_kw": intercept, "reason": None})
+        empty.update({"heat_kw": slope if neat else average,
+                      "baseline_kw": intercept if neat else idle,
+                      "method": "line" if neat else "average", "reason": None})
         self._fit_cache = empty
         return empty
 
@@ -236,7 +242,14 @@ class HeatingCostModel:
         now: datetime,
         forecast_points: list[dict[str, object]],
         rate_gbp_per_kwh: float,
+        *,
+        observed_demand_hours: float | None = None,
     ) -> dict[str, object]:
+        """Estimate one day's heating cost.
+
+        ``observed_demand_hours`` is the demand already recorded for the day,
+        when the caller keeps its own totals.
+        """
         a, b, current = _time(start), _time(end), _time(now)
         rate = _number(rate_gbp_per_kwh)
         if current is not None:
@@ -253,7 +266,8 @@ class HeatingCostModel:
         elapsed_end = min(b, current)
         demand_hours = 0.0
         if elapsed_end > a:
-            observed = self._integral(a, elapsed_end)
+            observed = (observed_demand_hours if observed_demand_hours is not None
+                        else self._integral(a, elapsed_end))
             if observed is None:
                 return {"cost_gbp": None, "reason": "incomplete_observations", **common}
             demand_hours += observed

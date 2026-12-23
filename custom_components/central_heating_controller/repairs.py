@@ -12,15 +12,14 @@ from .const import (
     CONF_DESTINATION,
     CONF_HOME_ZONE,
     CONF_PERSONS,
-    CONF_SCHEDULE,
     DOMAIN,
+    OLD_CONF_SCHEDULE,
 )
 
 _INPUT_LABELS = {
     CONF_CLIMATE: "thermostat",
     CONF_PERSONS: "people",
     CONF_HOME_ZONE: "home zone",
-    CONF_SCHEDULE: "heating schedule",
     CONF_DESTINATION: "destination",
     CONF_ARRIVAL_TIME: "arrival time",
 }
@@ -28,7 +27,7 @@ _INPUT_LABELS = {
 
 def delete_entry_issues(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Delete every repair issue owned by a config entry."""
-    for config_key in _INPUT_LABELS:
+    for config_key in (*_INPUT_LABELS, OLD_CONF_SCHEDULE):
         ir.async_delete_issue(hass, DOMAIN, f"{entry.entry_id}_{config_key}")
 
 

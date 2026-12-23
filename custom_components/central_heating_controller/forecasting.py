@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import exp, isfinite, sqrt
@@ -15,6 +16,10 @@ _LOSS_BOUNDS = (0.005, 0.5)
 _GAIN_BOUNDS = (0.05, 8.0)
 _PRIOR_LOSS = 0.08
 _PRIOR_GAIN = 1.5
+# Thermostats that report in steps at least this large (0.5 °C or 1 °F) cannot
+# show a believable slope over 15 minutes: they read as no change, then a jump.
+_COARSE_STEP = 0.2
+_MIN_STEPS_SEEN = 5
 
 
 def _number(value: object) -> float | None:
@@ -93,6 +98,9 @@ class ThermalForecaster:
         self._window_policy_hours = 0.0
         self._window_deficit_hours = 0.0
         self._window_demand_hours = 0.0
+        self._window_on_change = False
+        self._steps: deque[float] = deque(maxlen=40)
+        self._resolution: float | None = None
         # Row: immediate demand, negative indoor/outdoor difference, slope,
         # then filtered demand at each non-zero candidate response time.
         self._rows: list[tuple[float, ...]] = []
@@ -106,10 +114,36 @@ class ThermalForecaster:
         self._demand_model_learned = False
         self._residual_rate = 1.0
         self._identifiable = False
+        # Fitting after every window is right for live use. Replaying days of
+        # history sets a larger number, then calls ``refit`` at the end.
+        self.fit_every = 1
 
     @property
     def sample_count(self) -> int:
         return len(self._rows)
+
+    @property
+    def resolution(self) -> float | None:
+        """Smallest temperature step seen from the thermostat, once known."""
+        return self._resolution
+
+    @property
+    def _coarse(self) -> bool:
+        return self._resolution is not None and self._resolution >= _COARSE_STEP
+
+    def _note_step(self, step: float) -> None:
+        """Learn how finely the thermostat reports, from the changes it makes."""
+        self._steps.append(step)
+        if len(self._steps) < _MIN_STEPS_SEEN:
+            return
+        was_coarse = self._coarse
+        self._resolution = round(min(self._steps), 3)
+        if self._coarse != was_coarse:
+            # Slopes measured the other way are not comparable; begin again.
+            self._rows.clear()
+            self._policy_rows.clear()
+            self._identifiable = self._lag_learned = self._demand_model_learned = False
+            self._clear_window()
 
     @property
     def heat_gain_c_per_hour(self) -> float:
@@ -130,6 +164,64 @@ class ThermalForecaster:
     @property
     def demand_model_learned(self) -> bool:
         return self._demand_model_learned
+
+    @property
+    def identified(self) -> bool:
+        """Whether heating and cooling have both been seen well enough to fit."""
+        return self._identifiable
+
+    @property
+    def modulating(self) -> bool:
+        """Whether the heating signal is a power level rather than on or off."""
+        return self._fractional_mode
+
+    @property
+    def current_response(self) -> float:
+        """How much of the heating is being felt in the room right now, 0 to 1."""
+        return self._response[_LAGS.index(self._lag_minutes)]
+
+    def _modelled_demand(
+        self, target: float | None, indoor: float, outside: float, heating: bool
+    ) -> tuple[float, bool]:
+        """Predict how hard the thermostat asks for heat, and whether it is on."""
+        if target is None:
+            return 0.0, False
+        if not (self._fractional_mode or self._demand_model_learned):
+            heating = indoor < target if heating else indoor < target - 0.15
+            return float(heating), heating
+        deficit = target - indoor
+        if deficit < -0.15:
+            demand = 0.0
+        elif self._demand_model_learned:
+            demand = min(
+                1.0,
+                max(0.0, self._maintenance_demand + self._demand_gain * max(0.0, deficit)),
+            )
+        else:
+            maintenance = min(0.25, self._loss * max(0.0, indoor - outside) / self._gain)
+            demand = min(1.0, maintenance + 0.35 * max(0.0, deficit))
+        return demand, demand > 0.05
+
+    def _step(
+        self, indoor: float, response: float, demand: float, outside: float
+    ) -> tuple[float, float]:
+        """Move the room and the felt heating on by one minute."""
+        if self._lag_minutes:
+            decay = exp(-1 / self._lag_minutes)
+            average = demand + (response - demand) * self._lag_minutes * (1 - decay)
+            response = demand + (response - demand) * decay
+        else:
+            average = response = demand
+        return indoor + (self._gain * average - self._loss * (indoor - outside)) / 60, response
+
+    def advance(
+        self, indoor: float, response: float, target: float | None, outside: float, minutes: int
+    ) -> tuple[float, float]:
+        """Carry a simulated room forward under a known target and weather."""
+        for _ in range(minutes):
+            demand, _ = self._modelled_demand(target, indoor, outside, response > 0.5)
+            indoor, response = self._step(indoor, response, demand, outside)
+        return indoor, response
 
     @property
     def ready(self) -> bool:
@@ -243,16 +335,33 @@ class ThermalForecaster:
                 )
                 self._response[index] = average_demand + (initial - average_demand) * decay
             self._window_heat_hours[index] += hours * average_response
+        step = abs(indoor - old_indoor)
+        if step > 1e-6:
+            self._note_step(step)
+            if self._window_started is None:
+                self._start_window(current)
+                return False
         self._window_delta_hours += hours * (((old_indoor + indoor) - (old_outdoor + outdoor)) / 2)
         self._window_hours += hours
         if target is not None:
             self._window_policy_hours += hours
             self._window_deficit_hours += hours * (target - indoor)
             self._window_demand_hours += hours * demand
+        reading = indoor
+        if self._coarse:
+            # The room crosses the half-way mark at the moment a coarse reading
+            # changes, so only those moments give an exact temperature. Measure
+            # from one change to the next, however long that takes.
+            if step <= 1e-6:
+                return False
+            reading = (old_indoor + indoor) / 2
+            if not self._window_on_change:
+                self._start_window(current, reading, on_change=True)
+                return False
         if stamp - (self._window_started or stamp) < _WINDOW_DURATION:
             return False
         duration = self._window_hours
-        change = indoor - self._window_temperature
+        change = reading - self._window_temperature
         if duration <= 0 or abs(change) / duration > 8.0:
             self._response = [demand] * len(_LAGS)
             self._start_window(current)
@@ -276,13 +385,14 @@ class ThermalForecaster:
             )
             if len(self._policy_rows) > _MAX_ROWS:
                 self._policy_rows.pop(0)
-        self._fit()
-        self._fit_demand_policy()
-        self._start_window(current)
+        if len(self._rows) < 60 or len(self._rows) % self.fit_every == 0:
+            self.refit()
+        self._start_window(current, reading, on_change=self._coarse)
         return True
 
     def _clear_window(self) -> None:
         self._window_started = None
+        self._window_on_change = False
         self._window_hours = 0.0
         self._window_heat_hours = [0.0] * len(_LAGS)
         self._window_delta_hours = 0.0
@@ -290,10 +400,17 @@ class ThermalForecaster:
         self._window_deficit_hours = 0.0
         self._window_demand_hours = 0.0
 
-    def _start_window(self, observation: tuple[datetime, float, float, float]) -> None:
+    def _start_window(
+        self,
+        observation: tuple[datetime, float, float, float],
+        temperature: float | None = None,
+        *,
+        on_change: bool = False,
+    ) -> None:
         self._clear_window()
         self._window_started = observation[0]
-        self._window_temperature = observation[1]
+        self._window_temperature = observation[1] if temperature is None else temperature
+        self._window_on_change = on_change
 
     @staticmethod
     def _fit_rows(
@@ -320,6 +437,11 @@ class ThermalForecaster:
             weights = [1.0 if abs(error) <= 0.5 else 0.5 / abs(error) for error in residuals]
         rms = sqrt(sum(error * error for error in residuals) / len(rows))
         return gain, loss, rms
+
+    def refit(self) -> None:
+        """Work the house's behaviour out again from every stored window."""
+        self._fit()
+        self._fit_demand_policy()
 
     def _fit(self) -> None:
         excitation = self._excitation_threshold()
@@ -457,48 +579,25 @@ class ThermalForecaster:
             outside = _number(outdoor_temperature(at))
             if outside is None:
                 raise ValueError("outdoor forecast must return finite temperatures")
-            if target is None:
-                demand = 0.0
-                heating = False
-            elif self._fractional_mode or self._demand_model_learned:
-                deficit = target - indoor
-                if deficit < -0.15:
-                    demand = 0.0
-                elif self._demand_model_learned:
-                    demand = min(
-                        1.0,
-                        max(0.0, self._maintenance_demand + self._demand_gain * max(0.0, deficit)),
-                    )
-                else:
-                    maintenance = min(0.25, self._loss * max(0.0, indoor - outside) / self._gain)
-                    demand = min(1.0, maintenance + 0.35 * max(0.0, deficit))
-                previous_target = self._previous_target
-                if (
-                    previous is not None
-                    and self._fractional_mode
-                    and previous_target is not None
-                    and abs(target - previous_target) <= 0.05
-                    and timedelta(0) <= stamp - previous[0] <= timedelta(minutes=15)
-                ):
-                    age_minutes = (stamp - previous[0]).total_seconds() / 60
-                    weight = max(0.0, 1.0 - (age_minutes + index) / 15)
-                    demand = weight * previous[3] + (1 - weight) * demand
+            demand, heating = self._modelled_demand(target, indoor, outside, heating)
+            previous_target = self._previous_target
+            if (
+                target is not None
+                and previous is not None
+                and self._fractional_mode
+                and previous_target is not None
+                and abs(target - previous_target) <= 0.05
+                and timedelta(0) <= stamp - previous[0] <= timedelta(minutes=15)
+            ):
+                age_minutes = (stamp - previous[0]).total_seconds() / 60
+                weight = max(0.0, 1.0 - (age_minutes + index) / 15)
+                demand = weight * previous[3] + (1 - weight) * demand
                 heating = demand > 0.05
-            else:
-                heating = indoor < target if heating else indoor < target - 0.15
-                demand = float(heating)
             if index % step_minutes == 0 or index == total_minutes:
                 points.append(ForecastPoint(at, indoor, outside, target, heating, demand))
             if index == total_minutes:
                 break
-            if self._lag_minutes:
-                decay = exp(-1 / self._lag_minutes)
-                average_response = demand + (response - demand) * self._lag_minutes * (1 - decay)
-                response = demand + (response - demand) * decay
-            else:
-                average_response = demand
-                response = demand
-            indoor += (self._gain * average_response - self._loss * (indoor - outside)) / 60
+            indoor, response = self._step(indoor, response, demand, outside)
         return ForecastResult(
             tuple(points),
             self.confidence,
@@ -517,6 +616,7 @@ class ThermalForecaster:
             "version": 2,
             "rows": [list(row) for row in self._rows],
             "policy_rows": [list(row) for row in self._policy_rows],
+            "resolution": self._resolution,
         }
 
     @classmethod
@@ -563,8 +663,20 @@ class ThermalForecaster:
             ):
                 return cls()
             checked_policy.append((deficit, demand))
+        if "resolution" in data:
+            resolution = _number(data["resolution"])
+            model._resolution = resolution if resolution is not None and resolution > 0 else None
+        else:
+            # Saved before 2.0. Those windows were always 15 minutes long, so a
+            # coarse thermostat shows up as slopes that are zero or very steep.
+            # Such rows taught the wrong house; keep only what they reveal.
+            moving = [abs(row[2]) / 4 for row in checked if abs(row[2]) > 1e-3]
+            if len(moving) >= _MIN_STEPS_SEEN and min(moving) >= _COARSE_STEP * 0.8:
+                model._resolution = round(min(moving), 3)
+                return model
+        if model._resolution is not None:
+            model._steps.extend([model._resolution] * _MIN_STEPS_SEEN)
         model._rows = checked
         model._policy_rows = checked_policy
-        model._fit()
-        model._fit_demand_policy()
+        model.refit()
         return model

@@ -43,8 +43,8 @@ document.querySelector("#run").onclick = async () => {
     document.querySelector("#fixture").replaceChildren(card);
     const root=card.shadowRoot;
     const shell=root.querySelector("ha-card"), svg=root.querySelector("svg");
-    const line=root.querySelector(".chc-chart-indoor"), oldPath=line.getAttribute("d");
-    const header=root.querySelector(".chc-kiosk-now");
+    const line=root.querySelector(".line.indoor"), oldPath=line.getAttribute("d");
+    const header=root.querySelector(".now");
     let renders=0, builds=0;
     const render=card._render.bind(card), build=card._buildForecast.bind(card);
     card._render=()=>{renders++;return render();};
@@ -69,21 +69,21 @@ document.querySelector("#run").onclick = async () => {
       forecast:points.map((p,index)=>({...p,temperature:p.temperature+0.4,
         heating_demand_percent:index%3 ? 40 : 0})),
     }}});
-    assert(builds===1 && root.querySelector("svg")===svg && root.querySelector(".chc-chart-indoor")===line,
+    assert(builds===1 && root.querySelector("svg")===svg && root.querySelector(".line.indoor")===line,
       "New forecast retains SVG and line nodes");
-    assert(line.getAttribute("d")!==oldPath && root.querySelectorAll(".chc-heating-band").length===192,
+    assert(line.getAttribute("d")!==oldPath && root.querySelectorAll(".band").length===192,
       "New forecast updates geometry and heating bands");
-    assert(root.querySelector(".chc-kiosk-caption").textContent==="Early estimate",
+    assert(root.querySelector(".caption").textContent==="Early estimate",
       "Confidence change updates footer");
     const desc=root.querySelector("desc").textContent;
     hass={...hass,config:{time_zone:"America/New_York"}};card.hass=hass;
     assert(root.querySelector("desc").textContent!==desc && root.querySelector("svg")===svg,
       "Time-zone change updates axis labels while retaining SVG");
     update({[forecastId]:undefined});
-    assert(!root.querySelector("svg") && root.querySelector(".chc-kiosk-empty"),
+    assert(!root.querySelector("svg") && root.querySelector(".empty"),
       "Removed forecast clears chart and displays unavailable state");
     update({[forecastId]:forecast,[statusId]:undefined});
-    assert(root.querySelector("svg") && root.querySelector(".chc-kiosk-now").textContent==="—",
+    assert(root.querySelector("svg") && root.querySelector(".now").textContent==="—",
       "Forecast recovers; missing status clears the current temperature");
     update({[statusId]:createHass().states[statusId]});
     const override="sensor.custom_forecast";
@@ -92,10 +92,9 @@ document.querySelector("#run").onclick = async () => {
         target_temperature:p.target_temperature*1.8+32})),
     }}}};
     card.hass=hass;card.setConfig({entity:statusId,entities:{indoor_temperature_forecast:override}});
-    assert(root.querySelector(".chc-kiosk-now").textContent.includes("°F")
+    assert(root.querySelector(".now").textContent.includes("°F")
       && root.querySelector("desc").textContent.includes("°F"),
       "Configured forecast override changes unit and chart data");
-    assert(hass.calls.length===0,"No heating services called");
     card.setConfig({entity:statusId});
     results.textContent="PASS\n"+checks.join("\n");
   } catch(error) {results.textContent="FAIL\n"+checks.join("\n")+"\n"+error.stack;}
