@@ -144,6 +144,44 @@
       "smart_temperature_out_of_range": "Night must be within the thermostat's limits and no higher than the comfort temperature."
     }
   },
+  "config_subentries": {
+    "room": {
+      "entry_type": "Room",
+      "initiate_flow": {
+        "user": "Add room",
+        "reconfigure": "Edit room"
+      },
+      "step": {
+        "user": {
+          "title": "Add a room",
+          "description": "Shown under Rooms on the Heating screen. It never changes the heating.",
+          "data": {
+            "name": "Name",
+            "temperature_entity": "Temperature sensor or thermostat (optional)",
+            "humidity_entity": "Humidity sensor (optional)"
+          }
+        },
+        "reconfigure": {
+          "title": "Edit room",
+          "description": "Shown under Rooms on the Heating screen. It never changes the heating.",
+          "data": {
+            "name": "Name",
+            "temperature_entity": "Temperature sensor or thermostat (optional)",
+            "humidity_entity": "Humidity sensor (optional)"
+          }
+        }
+      },
+      "error": {
+        "name_required": "Give the room a name.",
+        "name_used": "There is already a room with this name.",
+        "sensor_required": "Choose a temperature or a humidity sensor.",
+        "entity_not_found": "The selected entity does not exist."
+      },
+      "abort": {
+        "reconfigure_successful": "The room has been updated."
+      }
+    }
+  },
   "issues": {
     "missing_entity": {
       "title": "Heating input unavailable",

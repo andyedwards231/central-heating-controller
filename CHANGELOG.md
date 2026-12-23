@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0 — 2026-12-23
+
+A **Rooms** page on the Heating screen, with the temperature and humidity around
+the house. Add rooms with **Add room** on the integration's page.
+
+- Every room now, with its last 24 hours and its low and high.
+- The warmest and coolest room, and the average.
+- Tap a room for the last 24 hours or 7 days, with low, average and high.
+
+Rooms are only shown. They never affect the heating, and adding or changing one
+does not restart the controller.
+
 ## 2.1.0 — 2026-12-23
 
 Look back over the last seven days. Arrows above the chart step a day at a time,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +13,15 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util.hass_dict import HassKey
 
 from .const import DOMAIN, MAX_BOOST_MINUTES, MIN_BOOST_MINUTES
-from .dashboard import dashboard
+from .dashboard import dashboard, native_unit
 from .past import async_past_day
+from .rooms import STEPS, async_rooms_history
 
+_REFRESH = timedelta(minutes=1)
 _FILES = Path(__file__).parent / "frontend"
 _FILES_URL = f"/{DOMAIN}_files"
 _ELEMENT = "central-heating-panel"
@@ -38,7 +41,7 @@ async def async_setup_panel_files(hass: HomeAssistant) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(_FILES_URL, str(_FILES), cache_headers=True)]
     )
-    for command in (ws_subscribe, ws_past_day, ws_set_mode, ws_boost, ws_set_times, ws_early_start):
+    for command in (ws_subscribe, ws_past_day, ws_rooms, ws_set_mode, ws_boost, ws_set_times, ws_early_start):
         websocket_api.async_register_command(hass, command)
 
 
@@ -114,9 +117,13 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     def send() -> None:
         connection.send_message(websocket_api.event_message(msg["id"], dashboard(coordinator)))
 
+    # Rooms and the time move on even when nothing about the heating changed.
+    stop_clock = async_track_time_interval(hass, callback(lambda _: send()), _REFRESH, cancel_on_shutdown=True)
+
     @callback
     def closed() -> None:
         """Tell the screen to subscribe again after the integration reloads."""
+        stop_clock()
         connection.send_message(websocket_api.event_message(msg["id"], None))
 
     unsubscribe = coordinator.async_add_listener(send)
@@ -126,6 +133,7 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     def stop() -> None:
         unsubscribe()
         stop_watching()
+        stop_clock()
 
     connection.subscriptions[msg["id"]] = stop
     connection.send_result(msg["id"])
@@ -142,6 +150,21 @@ async def ws_past_day(hass: HomeAssistant, connection, msg: dict[str, Any]) -> N
     try:
         connection.send_result(msg["id"], await async_past_day(_coordinator(hass, msg["entry_id"]), msg["date"]))
     except (HomeAssistantError, ValueError) as err:
+        connection.send_error(msg["id"], "failed", str(err))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/rooms", vol.Required("entry_id"): str,
+    vol.Required("days"): vol.In(tuple(STEPS)), vol.Optional("room"): str,
+})
+@websocket_api.async_response
+async def ws_rooms(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Answer with the last days of the rooms."""
+    try:
+        coordinator = _coordinator(hass, msg["entry_id"])
+        connection.send_result(msg["id"], await async_rooms_history(
+            hass, coordinator.entry, native_unit(coordinator)[1], msg["days"], msg.get("room")))
+    except HomeAssistantError as err:
         connection.send_error(msg["id"], "failed", str(err))
 
 

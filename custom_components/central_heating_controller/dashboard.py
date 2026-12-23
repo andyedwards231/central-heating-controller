@@ -14,6 +14,7 @@ from .const import CONF_GAS_CONSUMPTION, CONF_GAS_RATE, CONF_WEATHER
 from .coordinator import ControllerCoordinator
 from .history import ON_THRESHOLD, PAST_DAYS, HeatingRun, add_to_runs, expected_runs
 from .models import ControllerStatus
+from .rooms import rooms_now
 
 _LEARNING_STEPS = (
     ("warm_ups", ("thermal_windows", "model_score")),
@@ -180,6 +181,7 @@ def dashboard(coordinator: ControllerCoordinator) -> dict[str, Any]:
             "step": round(math.ceil(0.5 / step - 1e-9) * step, 4)
                     if capabilities and (step := capabilities.step) else 0.5,
         },
+        "rooms": rooms_now(coordinator.hass, coordinator.entry, native),
         "learning": _learning(coordinator, native, outdoor, today),
     }
 

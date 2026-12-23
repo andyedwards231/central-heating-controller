@@ -46,6 +46,8 @@ learn how the house heats, so it does not start from nothing.
   today's gas cost and boiler time against yesterday, and the last seven days.
   The arrows above the chart go back a day at a time, up to seven days, to see
   when the boiler ran, for how long, and why. Tapping a day below does the same.
+- **Rooms**: the temperature and humidity in each room, with the last 24 hours.
+  Tap a room for a larger chart, the last 7 days, and its low, average and high.
 - **Comfort times**: drag a block to move it, or its ends to change the start or
   end. **+** adds a time. Copy a day to the weekdays or the whole week.
 - **Learning**: what has been learned, what is left, and yesterday's real
@@ -199,6 +201,14 @@ data:
       - start: "06:30"
         end: "08:00"
 ```
+
+## Rooms
+
+On **Settings → Devices & services → Central Heating Controller**, press **Add
+room**. Give it a name and choose a temperature sensor or thermostat, a humidity
+sensor, or both. Each room can be edited or deleted on the same page.
+
+Rooms are for looking at only: they never change when the heating comes on.
 
 ## Tado X
 

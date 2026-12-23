@@ -29,12 +29,14 @@ function snapshot(changes = {}) {
       steps: STEPS.map((name) => step(name, true, { count: 40, needed: 24, error: 0.2, minutes: 21 })),
       facts: { warm_minutes: 29, cool_minutes: 66, delay_minutes: 21 }, actual: [], expected: [],
     },
+    rooms: [],
     ...changes,
   };
 }
 const ui = (changes = {}) => ({
   tab: "now", view: "chart", boosts: false, hover: null, selected: [1, 0], changes: {}, width: 1000,
-  mode: null, early: null, problem: null, waiting: "", menuButton: false, day: null, past: null, lost: null, ...changes,
+  mode: null, early: null, problem: null, waiting: "", menuButton: false, day: null, past: null, lost: null,
+  room: null, span: 1, roomDay: null, week: null, admin: true, ...changes,
 });
 
 test("numbers read naturally", () => {
@@ -250,4 +252,54 @@ test("the arrows stop at the oldest day and at the next 24 hours", () => {
   assert.deepEqual(arrows(null), ["2026-01-20", "stop"]);
   assert.deepEqual(arrows("2026-01-20"), ["2026-01-19", ""]);
   assert.deepEqual(arrows("2026-01-14"), ["stop", "2026-01-15"]);
+});
+
+const room = (id, name, temperature, humidity) => ({ id, name, temperature, humidity,
+  measures: [temperature !== undefined && "temperature", humidity !== undefined && "humidity"].filter(Boolean) });
+const ROOMS = [room("a", "Bedroom", 18.5, 55), room("b", "Kitchen", 21, undefined), room("c", "Loft", undefined, 70)];
+const stat = (low, high) => ({ low, low_at: NOW - 3 * HOUR, average: (low + high) / 2, high, high_at: NOW - HOUR });
+const readings = (days = 1) => ({
+  days, start: NOW - days * 24 * HOUR, end: NOW,
+  rooms: Object.fromEntries(ROOMS.map((r) => [r.id, {
+    temperature: r.measures.includes("temperature") ? stat(17, 19) : null, humidity: r.measures.includes("humidity") ? stat(50, 60) : null,
+    rows: Array.from({ length: 144 }, (_, i) => [NOW - days * (24 * HOUR - i * 600), r.temperature === undefined ? null : 17 + i / 72, r.humidity === undefined ? null : 50]),
+  }])),
+});
+
+test("rooms are compared only when there are two temperatures", () => {
+  const { warmest, coolest, average } = panel.houseSummary(ROOMS);
+  assert.deepEqual([warmest.name, coolest.name, average], ["Kitchen", "Bedroom", 19.75]);
+  assert.equal(panel.houseSummary([ROOMS[0], ROOMS[2], room("d", "Hall", null)]), null);
+});
+
+test("a room is rising or falling only beyond a sensor's flicker", () => {
+  const rows = (then, now) => [[0, then], [1800, then], [3600, now], [5400, now]];
+  assert.deepEqual([[18, 18.2], [18, 18.5], [18, 17], [null, 18]].map(([a, b]) => panel.trend(rows(a, b))), [null, "up", "down", null]);
+  assert.equal(panel.trend(undefined), null);
+});
+
+test("the rooms page shows every room, and says how to add the first", () => {
+  const empty = panel.roomsView(snapshot(), ui({ tab: "rooms" }));
+  assert.ok(empty.includes("No rooms yet") && empty.includes('data-do="setup"'));
+  // Only an administrator can change settings, so nobody else gets the button.
+  assert.ok(!panel.roomsView(snapshot(), ui({ admin: false })).includes("setup"));
+  const page = panel.roomsView(snapshot({ rooms: ROOMS }), ui({ roomDay: readings() }));
+  for (const text of ["Warmest", "Bedroom", "18.5°", "55%", "Kitchen", "Loft", "70%", "17.0° – 19.0°", "50% – 60%"]) assert.ok(page.includes(text), text);
+  assert.equal(page.match(/class="spark" viewBox/g).length, 3);
+  // Before the history arrives the readings are there already.
+  assert.ok(panel.roomsView(snapshot({ rooms: ROOMS }), ui()).includes("18.5°"));
+  assert.ok(!panel.roomsView(snapshot({ rooms: [room("a", "<img>", 18)] }), ui()).includes("<img>"));
+  assert.ok(!page.includes("NaN") && !page.includes("undefined"));
+});
+
+test("one room shows a day or a week, with low, average and high", () => {
+  const view = (changes) => panel.roomsView(snapshot({ rooms: ROOMS }), ui({ room: "a", roomDay: readings(), ...changes }));
+  for (const text of ["Bedroom", "Humidity", "Average", "17.0°", "03:00", "Now"]) assert.ok(view().includes(text), text);
+  assert.ok(view({ hover: 0.5 }).includes("<b>18:00</b>"));
+  const week = view({ span: 7, week: readings(7), hover: 0.5 });
+  assert.ok(week.includes("Tue 03:00") && week.includes("Fri 18:00") && week.includes(">Sat</span>"));
+  // The day is never drawn as if it were the week.
+  assert.ok(!view({ span: 7 }).includes("data-plot"));
+  assert.ok(!view({ room: "b" }).includes("Humidity") && !view({ room: "c" }).includes("Temperature"));
+  assert.ok(view({ room: "gone" }).includes("Warmest"));
 });

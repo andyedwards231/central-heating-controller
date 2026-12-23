@@ -23,9 +23,17 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
+    ConfigSubentryFlow,
     OptionsFlow,
+    SubentryFlowResult,
 )
-from homeassistant.const import ATTR_SUPPORTED_FEATURES, ATTR_UNIT_OF_MEASUREMENT, UnitOfTemperature, UnitOfTime
+from homeassistant.const import (
+    ATTR_SUPPORTED_FEATURES,
+    ATTR_UNIT_OF_MEASUREMENT,
+    CONF_NAME,
+    UnitOfTemperature,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
@@ -43,6 +51,8 @@ from .const import (
     CONF_MAX_WARMUP_MINUTES,
     CONF_PERSONS,
     CONF_RESET_LEARNING,
+    CONF_ROOM_HUMIDITY,
+    CONF_ROOM_TEMPERATURE,
     CONF_SMART_COMFORT_SCHEDULE,
     CONF_SMART_NIGHT_START,
     CONF_SMART_NIGHT_END,
@@ -67,6 +77,7 @@ from .const import (
     DOMAIN,
     NAME,
     OPT_RESET_LEARNING_REQUESTED,
+    SUBENTRY_ROOM,
     WEEKDAYS,
 )
 
@@ -519,6 +530,14 @@ class CentralHeatingControllerConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the current-API options flow handler."""
         return CentralHeatingControllerOptionsFlow()
 
+    @classmethod
+    @callback
+    def async_get_supported_subentry_types(
+        cls, config_entry: ConfigEntry
+    ) -> dict[str, type[ConfigSubentryFlow]]:
+        """Let rooms be added to a controller."""
+        return {SUBENTRY_ROOM: RoomSubentryFlow}
+
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Collect and validate entity selections."""
         errors: dict[str, str] = {}
@@ -648,5 +667,72 @@ class CentralHeatingControllerOptionsFlow(OptionsFlow):
         return self.async_show_form(
             step_id="settings",
             data_schema=self.add_suggested_values_to_schema(schema, user_input or current),
+            errors=errors,
+        )
+
+
+_ROOM_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_NAME): selector.TextSelector(),
+        vol.Optional(CONF_ROOM_TEMPERATURE): _NullableEntitySelector(
+            selector.EntitySelectorConfig(
+                filter=[{"domain": "sensor", "device_class": "temperature"}, {"domain": "climate"}]
+            )
+        ),
+        vol.Optional(CONF_ROOM_HUMIDITY): _NullableEntitySelector(
+            selector.EntitySelectorConfig(domain="sensor", device_class="humidity")
+        ),
+    }
+)
+
+
+class RoomSubentryFlow(ConfigSubentryFlow):
+    """Add or change a room shown on the Heating screen."""
+
+    def _checked(
+        self, user_input: dict[str, Any], *, own_id: str | None = None
+    ) -> tuple[dict[str, str], str, dict[str, Any]]:
+        """Return any errors, the room's name and its sensors."""
+        name = user_input[CONF_NAME].strip()
+        sensors = {key: user_input.get(key) or None for key in (CONF_ROOM_TEMPERATURE, CONF_ROOM_HUMIDITY)}
+        errors: dict[str, str] = {}
+        if not name:
+            errors[CONF_NAME] = "name_required"
+        elif any(room.subentry_type == SUBENTRY_ROOM and room.subentry_id != own_id
+                 and room.title.casefold() == name.casefold()
+                 for room in self._get_entry().subentries.values()):
+            errors[CONF_NAME] = "name_used"
+        if not any(sensors.values()):
+            errors["base"] = "sensor_required"
+        errors |= {key: "entity_not_found" for key, entity_id in sensors.items()
+                   if entity_id and self.hass.states.get(entity_id) is None}
+        return errors, name, sensors
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        """Add a room."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors, name, sensors = self._checked(user_input)
+            if not errors:
+                return self.async_create_entry(title=name, data=sensors)
+        return self.async_show_form(
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(_ROOM_SCHEMA, user_input),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        """Change a room."""
+        room = self._get_reconfigure_subentry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors, name, sensors = self._checked(user_input, own_id=room.subentry_id)
+            if not errors:
+                return self.async_update_and_abort(self._get_entry(), room, title=name, data=sensors)
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                _ROOM_SCHEMA, user_input or {CONF_NAME: room.title, **room.data}
+            ),
             errors=errors,
         )

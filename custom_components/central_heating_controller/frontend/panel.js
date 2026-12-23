@@ -10,13 +10,14 @@ const DAY_SECONDS = 86400;
 
 const ICONS = {
   now: "M3 17 9 10l4 4 8-9M15 5h6v6",
+  rooms: "M3 11 12 4l9 7M5 10v10h14V10M12 20v-6",
   times: "M12 7v5l3 2M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z",
   learning: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   menu: "M4 7h16M4 12h16M4 17h16",
   back: "M15 5 8 12l7 7",
   forward: "M9 5l7 7-7 7",
 };
-const TABS = [["now", "Now"], ["times", "Comfort times"], ["learning", "Learning"]];
+const TABS = [["now", "Now"], ["rooms", "Rooms"], ["times", "Comfort times"], ["learning", "Learning"]];
 const MODES = [["auto", "Auto"], ["away", "Away"], ["off", "Off"]];
 const BOOSTS = [[30, "30 min"], [60, "1 hour"], [120, "2 hours"]];
 
@@ -64,6 +65,9 @@ export function clock(seconds, zone) {
   }
   return clocks.get(zone).format(seconds * 1000);
 }
+
+const weekday = (seconds, zone) =>
+  new Intl.DateTimeFormat("en-GB", { timeZone: zone, weekday: "short" }).format(seconds * 1000);
 
 export const toMinutes = (text) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3, 5));
 export const toTime = (minutes) =>
@@ -153,6 +157,19 @@ export function hourMarks(start, zone, width, length = DAY_SECONDS) {
 
 /** What the chart covers: the next 24 hours, or one past day. */
 const spanOf = (data, past) => (past ? [past.start, past.end - past.start] : [data.now, DAY_SECONDS]);
+
+/** Times under a chart that ends now: every six hours, or each midnight. */
+export function roomMarks(history, zone, width) {
+  const { start, end, days } = history;
+  const marks = [];
+  for (let t = Math.ceil(start / 1800) * 1800; t < end; t += 1800) {
+    const text = clock(t, zone);
+    const x = (t - start) / (end - start);
+    const wanted = days === 1 ? text.endsWith(":00") && Number(text.slice(0, 2)) % 6 === 0 : text === "00:00";
+    if (wanted && x * width > 20 && (1 - x) * width > 48) marks.push({ x, text: days === 1 ? text : weekday(t, zone) });
+  }
+  return marks;
+}
 
 /** Heating periods on the chart, with labels that do not collide. */
 export function bands(data, width, past = null) {
@@ -462,6 +479,146 @@ function cardsView(data, ui) {
   </div>`;
 }
 
+/* ---------- Rooms ---------- */
+
+const MEASURES = {
+  temperature: { column: 1, name: "Temperature", colour: "#C2410C", format: (v) => degrees(v, true), least: 2 },
+  humidity: { column: 2, name: "Humidity", colour: "#00897B", format: (v) => (has(v) ? `${Math.round(v)}%` : "–"), least: 10 },
+};
+const drop = `<svg width="13" height="16" viewBox="0 0 13 16" aria-hidden="true"><path d="M6.5 1C9 4.5 11.5 7 11.5 10a5 5 0 0 1-10 0C1.5 7 4 4.5 6.5 1Z" fill="#00897B"/></svg>`;
+
+/** The warmest and coolest room and the average, once there are two to compare. */
+export function houseSummary(rooms) {
+  const known = rooms.filter((r) => has(r.temperature));
+  if (known.length < 2) return null;
+  const sorted = [...known].sort((a, b) => a.temperature - b.temperature);
+  return { warmest: sorted.at(-1), coolest: sorted[0], average: known.reduce((sum, r) => sum + r.temperature, 0) / known.length };
+}
+
+/** "up" or "down" when a room moved by more than a sensor's flicker in the last hour. */
+export function trend(rows) {
+  const last = rows?.at(-1);
+  const before = last && rows.findLast((r) => r[0] <= last[0] - 3600);
+  if (!has(last?.[1]) || !has(before?.[1])) return null;
+  const change = last[1] - before[1];
+  return Math.abs(change) < 0.3 ? null : change > 0 ? "up" : "down";
+}
+
+/** How many degrees every small chart covers, so a steeper line is a bigger change. */
+function widest(rooms, history, key) {
+  const spans = rooms.map((r) => history?.rooms[r.id]?.[key]).filter(Boolean).map((s) => s.high - s.low);
+  return Math.max(MEASURES[key].least, ...spans);
+}
+
+function spark(rows, key, span) {
+  const { column, colour } = MEASURES[key];
+  const range = scale(rows.map((r) => r[column]), { least: span, above: 0.08, below: 0.08 });
+  if (!range) return '<div class="spark"></div>';
+  const points = rows.map((r, i) => [rows.length > 1 ? i / (rows.length - 1) : 1, r[column]]);
+  return `<svg class="spark" viewBox="0 0 1000 56" preserveAspectRatio="none" aria-hidden="true">
+    <path d="${path(points, range.y, { height: 56 })}" stroke="${colour}"/></svg>`;
+}
+
+export function roomCard(room, history, spans) {
+  const main = room.measures[0];
+  const own = history?.rooms[room.id];
+  const { format } = MEASURES[main];
+  const moving = main === "temperature" ? trend(own?.rows) : null;
+  const range = own?.[main];
+  return `<button class="card room" data-do="room" data-value="${esc(room.id)}">
+    <span class="between"><strong>${esc(room.name)}</strong>${main === "temperature" && room.measures.includes("humidity")
+      ? `<span class="humid" aria-label="Humidity ${MEASURES.humidity.format(room.humidity)}">${drop}${MEASURES.humidity.format(room.humidity)}</span>` : ""}</span>
+    <span class="reading"><b>${format(room[main])}</b>${moving ? `<svg width="18" height="18" viewBox="0 0 18 18" role="img" aria-label="${moving === "up" ? "Rising" : "Falling"}">
+      <path d="${moving === "up" ? "M4 14 14 4M6 4h8v8" : "M4 4l10 10M14 6v8H6"}" fill="none" stroke="#4A5956" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ""}</span>
+    ${own ? spark(own.rows, main, spans[main]) : '<div class="spark"></div>'}
+    <span class="quiet low">${range ? `${format(range.low)} – ${format(range.high)}` : history ? "No readings" : "&nbsp;"}</span>
+  </button>`;
+}
+
+function roomChart(room, history, data, ui) {
+  const { rows } = history.rooms[room.id];
+  const [start, length] = [history.start, history.end - history.start];
+  const at = (seconds) => (seconds - start) / length;
+  const lanes = room.measures.map((key, i) => ({
+    key, ...MEASURES[key], height: i ? 90 : 300,
+    range: scale(rows.map((r) => r[MEASURES[key].column]), i ? { least: 20, above: 0.12, below: 0.12, lines: 2 } : { least: key === "humidity" ? 20 : 4 }),
+  })).filter((lane) => lane.range);
+  if (!lanes.length) return '<div class="empty">Home Assistant has no readings for this time.</div>';
+  const marks = roomMarks(history, data.time_zone, ui.width);
+  const midnights = history.days === 1 ? [] : marks;
+  let tip = "";
+  if (has(ui.hover)) {
+    const when = start + ui.hover * length;
+    const row = rows.reduce((best, r) => (Math.abs(r[0] - when) < Math.abs(best[0] - when) ? r : best));
+    const left = `${(ui.hover * 100).toFixed(2)}%`;
+    const day = history.days === 1 ? "" : `${weekday(row[0], data.time_zone)} `;
+    tip = `<div class="cursor${lanes.length > 1 ? "" : " only"}" style="left:${left}"></div>
+      <div class="tip" style="left:${left};transform:translateX(${ui.hover > 0.6 ? "calc(-100% - 10px)" : "10px"})">
+      <b>${day}${clock(row[0], data.time_zone)}</b>${lanes.map((l) => `<span>${l.name} ${l.format(row[l.column])}</span>`).join("")}</div>`;
+  }
+  const svg = (lane) => `<svg class="${lane.height === 90 ? "lane" : ""}" viewBox="0 0 1000 ${lane.height}" preserveAspectRatio="none" role="img"
+      aria-label="${lane.name} in ${esc(room.name)} over the last ${history.days === 1 ? "24 hours" : "7 days"}">
+      <path d="${lane.range.ticks.map((t) => `M0 ${(lane.range.y(t) * lane.height).toFixed(1)}H1000`).join("")}${
+        midnights.map((m) => `M${(m.x * 1000).toFixed(1)} 0V${lane.height}`).join("")}" class="grid"/>
+      <path d="${path(rows.map((r) => [at(r[0]), r[lane.column]]), lane.range.y, { height: lane.height })}" class="line" stroke="${lane.colour}"/></svg>`;
+  const labels = (lane) => lane.range.ticks.map((t) =>
+    `<span style="top:${(lane.range.y(t) * 100).toFixed(2)}%">${t}${lane.key === "humidity" ? "%" : "°"}</span>`).join("");
+  const [first, second] = lanes;
+  return `<div class="chart">
+    <div class="scale plot">${labels({ ...first })}</div>
+    <div class="plot area" data-plot>${svg({ ...first, height: 300 })}${tip}</div>
+    ${second ? `<div class="scale lane">${labels(second)}</div>${svg(second)}` : ""}
+    <span></span><div class="hours">${marks.map((m) =>
+      `<span style="left:${(m.x * 100).toFixed(2)}%">${m.text}</span>`).join("")}<b class="end">Now</b></div>
+  </div>`;
+}
+
+/** Low, average and high of each measure, with when they were. */
+function roomStats(room, history, zone) {
+  const own = history.rooms[room.id];
+  const when = (seconds) => `${history.days === 1 ? "" : `${weekday(seconds, zone)} `}${clock(seconds, zone)}`;
+  const cell = (text, note = "") => `<div><b>${text}</b>${note ? `<span>${note}</span>` : ""}</div>`;
+  return `<div class="stats"><span></span><span>Low</span><span>Average</span><span>High</span>${room.measures.map((key) => {
+    const [{ name, format, colour }, s] = [MEASURES[key], own[key]];
+    return `<span class="what"><i style="background:${colour}"></i>${name}</span>${s
+      ? cell(format(s.low), when(s.low_at)) + cell(format(s.average)) + cell(format(s.high), when(s.high_at))
+      : cell("–") + cell("–") + cell("–")}`;
+  }).join("")}</div>`;
+}
+
+function roomView(room, data, ui) {
+  const history = ui.span === 7 ? ui.week : ui.roomDay;
+  const ready = history?.rooms[room.id];
+  return `<div class="card stack big">
+    <div class="between centre"><button class="back" data-do="room" data-value="">${icon(ICONS.back)}<h2>${esc(room.name)}</h2></button></div>
+    <div class="head"><div class="readings">${room.measures.map((key, i) => `<div>
+      <span><i style="background:${MEASURES[key].colour}"></i>${MEASURES[key].name}</span><b${i ? "" : ' class="first"'}>${MEASURES[key].format(room[key])}</b></div>`).join("")}</div>
+      <div class="side">${segment([["1", "24 hours"], ["7", "7 days"]], String(ui.span), "span", "Show")}</div></div>
+    ${ready ? roomChart(room, history, data, ui) + roomStats(room, history, data.time_zone)
+      : `<div class="empty tall">${esc(ui.lost ?? "")}</div>`}
+  </div>`;
+}
+
+export function roomsView(data, ui) {
+  const { rooms } = data;
+  const setup = (name) => (ui.admin ? `<button class="soft white" data-do="setup">${name}</button>` : "");
+  if (!rooms.length) {
+    return `<div class="card empty rooms-empty"><h2>No rooms yet</h2>
+      <div>Add a room to see its temperature and humidity here.</div>${ui.admin
+        ? '<button class="boost" data-do="setup">Add a room</button>' : ""}</div>`;
+  }
+  const room = rooms.find((r) => r.id === ui.room);
+  if (room) return roomView(room, data, ui);
+  const house = houseSummary(rooms);
+  const fact = (name, value, where) => `<div class="card"><div class="quiet">${name}</div><b>${degrees(value, true)}</b>
+    <div class="quiet where">${esc(where)}</div></div>`;
+  const spans = Object.fromEntries(Object.keys(MEASURES).map((key) => [key, widest(rooms, ui.roomDay, key)]));
+  return `${house ? `<div class="facts house">${fact("Warmest", house.warmest.temperature, house.warmest.name)}${
+    fact("Coolest", house.coolest.temperature, house.coolest.name)}${fact("Average", house.average, "All rooms")}</div>` : ""}
+    <div class="rooms">${rooms.map((r) => roomCard(r, ui.roomDay, spans)).join("")}</div>
+    <div class="between centre foot-note"><span class="quiet">${esc(ui.lost ?? "Last 24 hours")}</span>${setup("Add or edit rooms")}</div>`;
+}
+
 /** Current settings with any edits not saved yet on top. */
 export function edited(data, changes) {
   const temperature = (key) => changes[`${key}_temperature`] ?? data.temperatures[key];
@@ -580,7 +737,7 @@ export function learningView(data, ui) {
 }
 
 export function pageView(data, ui) {
-  const views = { now: nowView, times: timesView, learning: learningView };
+  const views = { now: nowView, rooms: roomsView, times: timesView, learning: learningView };
   return `<div class="page">${topView(ui, data)}
     ${data ? views[ui.tab](data, ui) : `<div class="card empty">${esc(ui.waiting)}</div>`}
     ${ui.problem ? `<div class="toast" role="alert">${esc(ui.problem)}</div>` : ""}
@@ -700,6 +857,21 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
 .keys{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;color:#4A5956}.keys span{display:flex;align-items:center;gap:8px}
 .yesterday svg{height:200px}.hours24{margin-top:8px}
 .facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}.facts .card{padding:20px}.facts b{font-size:28px;line-height:1.2}
+.rooms{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:20px}
+.room{text-align:left;display:flex;flex-direction:column;gap:8px;min-height:0;font-variant-numeric:tabular-nums}
+@media(hover:hover){.room:hover{box-shadow:0 4px 16px #14211f1f}}
+.room>.between{align-items:center;min-height:22px}.room strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.humid{display:flex;align-items:center;gap:5px;flex:none;color:#4A5956;font-weight:500}
+.reading{display:flex;align-items:center;gap:8px}.reading b{font-size:40px;font-weight:700;line-height:1.05;letter-spacing:-.02em}
+.spark{display:block;width:100%;height:56px}.spark path,.chart .line{fill:none;stroke-width:3;stroke-linejoin:round;vector-effect:non-scaling-stroke}.spark path{stroke-width:2.5}
+.low{font-size:14px}
+.house b{font-variant-numeric:tabular-nums}.where{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.white{background:#fff}.rooms-empty{gap:12px;min-height:320px;align-content:center}
+.back{display:flex;align-items:center;gap:8px;padding:0 12px 0 0;margin:-6px 0 -6px -8px;text-align:left}
+.cursor.only{bottom:0}.hours .end{position:absolute;right:0}
+.stats{display:grid;grid-template-columns:minmax(0,1.3fr) repeat(3,minmax(0,1fr));gap:14px 12px;padding-top:18px;border-top:1px solid #DCE4E2;font-variant-numeric:tabular-nums}
+.stats>span,.stats div span{color:#4A5956}.stats b{display:block;font-size:22px;font-weight:600;line-height:1.2}.stats div span{font-size:14px}
+.stats .what{display:flex;align-items:center;gap:8px;color:#14211F;font-weight:500}.what i{width:14px;height:4px;border-radius:2px;flex:none}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:#14211F;color:#fff;border-radius:14px;padding:14px 18px;z-index:9;width:max-content;max-width:min(520px,calc(100% - 32px));font-weight:500}
 .foot{display:none}
 @container (max-width:980px){.four{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -717,8 +889,11 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
   .temp{padding:14px;grid-template-columns:minmax(0,1fr)}.pair button{flex:1}.temp b{font-size:28px}
   .note input{padding:0}
   .facts{gap:12px}.facts .card{padding:14px;font-size:14px}.facts b{font-size:20px}
+  .rooms{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.room{padding:14px}.reading b{font-size:32px}.spark{height:48px}
+  .stats{gap:12px 8px;font-size:14px}.stats b{font-size:18px}.stats .what i{display:none}
+  .house .where{font-size:14px}
   .foot{display:flex;position:sticky;bottom:0;z-index:4;margin:auto -12px 0;background:#fff;border-top:1px solid #DCE4E2;padding:6px 8px calc(6px + var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))}
-  .foot button{flex:1;min-height:56px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:14px;font-weight:600;color:#4A5956}
+  .foot button{flex:1 1 auto;min-height:56px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:14px;font-weight:600;color:#4A5956}
   .foot button[aria-pressed=true]{color:#A3300A}
   .toast{bottom:calc(88px + env(safe-area-inset-bottom,0px))}
 }
@@ -763,6 +938,7 @@ export class HeatingPanel extends Base {
       tab: "now", view: "chart", boosts: false, hover: null, selected: [0, 0], changes: {}, width: 900,
       mode: null, early: null, problem: null, waiting: "", menuButton: false,
       day: null, past: null, lost: null,
+      room: null, span: 1, roomDay: null, week: null, admin: false,
     };
     this._data = null;
     this._unsubscribe = null;
@@ -771,6 +947,7 @@ export class HeatingPanel extends Base {
   set hass(hass) {
     const changed = this._hass?.connection !== hass?.connection;
     this._hass = hass;
+    this._ui.admin = Boolean(hass?.user?.is_admin);
     this._updateMenuButton();
     if (changed && this.isConnected) this._connect();
   }
@@ -869,6 +1046,8 @@ export class HeatingPanel extends Base {
     if (this._ui.day && !data.days.some((d) => d.date === this._ui.day)) this._ui.day = null;
     // Today is still happening. Days that are over do not change.
     if (this._ui.day === data.days.at(-1).date && data.now - (this._loaded ?? 0) >= 60) this._load();
+    if (this._ui.room && !data.rooms.some((r) => r.id === this._ui.room)) this._ui.room = null;
+    if (this._ui.tab === "rooms") this._loadRooms();
     const [day, index] = this._ui.selected;
     if (!this._touched) {
       // Start on today, on the period that matters now or next.
@@ -925,7 +1104,12 @@ export class HeatingPanel extends Base {
   }
 
   _do_sidebar() { this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); }
-  _do_tab({ value }) { this._set({ tab: value, hover: null }); (this.ownerDocument.scrollingElement ?? this).scrollTo?.(0, 0); }
+  _do_tab({ value }) {
+    this._set({ tab: value, hover: null, lost: null, room: null, span: 1 });
+    if (value === "rooms" && this._data) this._loadRooms();
+    this._top();
+  }
+  _top() { (this.ownerDocument.scrollingElement ?? this).scrollTo?.(0, 0); }
   _do_view({ value }) { this._set({ view: value, hover: null }); }
   _do_day({ value, top }) {
     this._set({ day: value || null, hover: null, lost: null });
@@ -941,6 +1125,42 @@ export class HeatingPanel extends Base {
       if (this._ui.day === day) this._set({ past, lost: null });
     } catch {
       if (this._ui.day === day) this._set({ lost: "That day couldn’t be loaded. Try again." });
+    }
+  }
+
+  /* ----- Rooms ----- */
+
+  _do_room({ value }) {
+    this._set({ room: value || null, span: 1, week: null, hover: null });
+    this._top();
+  }
+
+  _do_span({ value }) {
+    this._set({ span: Number(value), hover: null });
+    this._loadRooms();
+  }
+
+  _do_setup() {
+    history.pushState(null, "", `/config/integrations/integration/${DOMAIN}`);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+  }
+
+  /** Fetch what the open page needs: every few minutes, or when the rooms change. */
+  async _loadRooms() {
+    const { room, span } = this._ui;
+    const days = room && span === 7 ? 7 : 1;
+    const wanted = JSON.stringify([days, days === 7 ? room : this._data.rooms.map((r) => [r.id, r.measures])]);
+    const fresh = this._asked?.wanted === wanted && this._data.now - this._asked.at < (days === 7 ? 1800 : 300);
+    if (!this._data.rooms.length || fresh) return;
+    const asked = this._asked = { wanted, at: this._data.now };
+    try {
+      const history = await this._hass.connection.sendMessagePromise({
+        type: `${DOMAIN}/rooms`, entry_id: this._entry, days, ...(days === 7 ? { room } : {}) });
+      if (days === 1) this._set({ roomDay: history, lost: null });
+      else if (this._ui.room === room) this._set({ week: history, lost: null });
+    } catch {
+      if (this._asked === asked) this._asked = null;
+      this._set({ lost: "The readings couldn’t be loaded" });
     }
   }
 

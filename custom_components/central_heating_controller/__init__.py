@@ -179,10 +179,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: CentralHeatingConfigEnt
 
 
 async def async_update_listener(hass: HomeAssistant, entry: CentralHeatingConfigEntry) -> None:
-    """Reload source changes; runtime setting edits already refresh in place."""
+    """Reload when the heating's settings changed, but not for rooms or edits already in use."""
     coordinator = getattr(getattr(entry, "runtime_data", None), "coordinator", None)
-    handled = getattr(coordinator, "handles_options_in_place", None)
-    if callable(handled) and handled(entry.options) is True:
+    applied = getattr(coordinator, "settings_applied", None)
+    if callable(applied) and applied() is True:
+        coordinator.async_show_rooms()
         return
     await hass.config_entries.async_reload(entry.entry_id)
 

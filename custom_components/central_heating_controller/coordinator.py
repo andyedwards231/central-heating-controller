@@ -289,7 +289,9 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self._learning_dirty = False
         self._smart_health_checked_at: datetime | None = None
         self._command_error: str | None = None
-        self._in_place_options: dict | None = None
+        # The settings this controller is running with.
+        self._applied = (dict(entry.data), dict(entry.options))
+        self._rooms = self._rooms_now()
 
     @property
     def time_zone(self):
@@ -1508,13 +1510,27 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             raise HomeAssistantError(_PROBLEMS.get(next(iter(errors.values())), "Those settings can't be used."))
         await self._async_update_options_in_place(dict(self.entry.options) | normalized)
 
-    def handles_options_in_place(self, options) -> bool:
-        """Only our validated runtime writes may bypass the normal source reload."""
-        return self._in_place_options is not None and self._in_place_options == dict(options)
+    def settings_applied(self) -> bool:
+        """Whether the heating already runs with these settings, so needs no reload.
+
+        So after our own validated writes, and when only the rooms changed.
+        """
+        return self._applied == (dict(self.entry.data), dict(self.entry.options))
+
+    def _rooms_now(self) -> list[tuple]:
+        """Copy the rooms: Home Assistant edits its own objects in place."""
+        return [(key, room.title, dict(room.data)) for key, room in self.entry.subentries.items()]
+
+    @callback
+    def async_show_rooms(self) -> None:
+        """Send changed rooms to open screens without working anything out again."""
+        if self._rooms != (rooms := self._rooms_now()):
+            self._rooms = rooms
+            super().async_update_listeners()
 
     async def _async_update_options_in_place(self, options: dict) -> None:
         """Persist a settings edit and refresh without removing HA entities."""
-        self._in_place_options = dict(options)
+        self._applied = (dict(self.entry.data), dict(options))
         self._preview_cache = None
         self._smart_target = None
         self._warming_for = None
