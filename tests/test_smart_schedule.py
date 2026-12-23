@@ -150,6 +150,49 @@ def test_a_house_that_cannot_get_warm_does_not_heat_for_hours_for_nothing() -> N
     assert not result.feasible
 
 
+class SlowToFeel(SimpleHouse):
+    """The same house, but heat takes about 20 minutes to be felt."""
+
+    def forecast(self, start, indoor, outside, target, *, hours, step_minutes):
+        at = start.astimezone(timezone.utc)
+        end, felt, points = at + timedelta(hours=hours), 0.0, []
+        while True:
+            demand = min(1.0, max(0.0, 2 * (target(at) - indoor)))
+            points.append(SimpleNamespace(at=at, indoor_temperature=indoor,
+                                          target_temperature=target(at), demand=demand))
+            if at >= end:
+                return SimpleNamespace(points=tuple(points), confidence=0.9)
+            for _ in range(5):
+                felt += (demand - felt) / 20
+                indoor += (self.warming * felt - self.cooling) / 60
+            at += timedelta(minutes=5)
+
+
+@pytest.mark.parametrize("minutes", [5, 18, 40, 75])
+def test_when_it_is_already_late_heating_starts_at_once(minutes) -> None:
+    now = MIDNIGHT + timedelta(hours=17, minutes=-minutes)
+    result = plan(now, 18.2, SlowToFeel())
+    assert result.warm_ups[0].start == now
+    assert result.target_at(now) == 20.0
+    assert not result.feasible
+
+
+@pytest.mark.parametrize("warming", [3.0, 2.0, 1.2, 0.9])
+def test_planning_again_every_five_minutes_never_keeps_putting_it_off(warming) -> None:
+    """The room turns out to cool a little faster than each plan expects."""
+    house, room, started = SlowToFeel(warming=warming), 18.6, None
+    first = plan(MIDNIGHT + timedelta(hours=3), room, house, night=("23:00", "06:59")).warm_ups[0]
+    now = MIDNIGHT + timedelta(hours=3)
+    while started is None and now < first.ready_by:
+        result = plan(now, room, house, night=("23:00", "06:59"))
+        if result.target_at(now) == 20.0:
+            started = now
+        room -= 0.6 * 5 / 60
+        now += timedelta(minutes=5)
+    assert started is not None
+    assert started <= first.start + timedelta(minutes=5)
+
+
 def test_a_warm_up_under_way_is_not_abandoned_when_the_forecast_improves() -> None:
     now = MIDNIGHT.replace(hour=6)
     ready = MIDNIGHT.replace(hour=7)

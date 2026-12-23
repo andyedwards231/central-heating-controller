@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from functools import cache
 from math import isfinite
 
 from .const import DEFAULT_COMFORT_TIMES, WEEKDAYS
@@ -168,8 +169,9 @@ def plan_smart_schedule(
     """Find the shortest warm-up that has each comfort period warm as it begins.
 
     Periods are solved in order, because heating for one changes how warm the
-    house is for the next. A period the heating cannot reach in time gets the
-    shortest warm-up that comes as close as an earlier start would.
+    house is for the next. When it is already too late to be warm in time,
+    heating starts at once. When the heating is too weak to ever get there, it
+    gets the shortest warm-up that comes as close as an earlier start would.
 
     ``warming_for`` is the period whose warm-up is already under way. It keeps
     going until that period starts, even if a warmer forecast says it could
@@ -238,6 +240,17 @@ def plan_smart_schedule(
                                    hours=until, step_minutes=5)
 
     warm_enough = float(comfort_temperature) - _TOLERANCE_C
+
+    @cache
+    def full_warm_up() -> float:
+        """Minutes to get warm, or as warm as the heating can, starting right now."""
+        comfort = target_transform(float(comfort_temperature)) if target_transform else float(comfort_temperature)
+        points = forecaster.forecast(now, indoor_temperature, outdoor_temperature, lambda at: comfort,
+                                     hours=min(hours, _MAX_LEAD_MINUTES / 60), step_minutes=5).points
+        enough = min(warm_enough, points[-1].indoor_temperature - _TOLERANCE_C)
+        return next(((point.at - start_utc).total_seconds() / 60
+                     for point in points if point.indoor_temperature >= enough), _MAX_LEAD_MINUTES)
+
     for ready in comfort_starts:
         minutes_away = (ready - start_utc).total_seconds() / 60
         until = max(minutes_away, 1) / 60
@@ -252,7 +265,12 @@ def plan_smart_schedule(
             continue
         if temperature_with(0) >= warm_enough:
             continue
-        needed = min(warm_enough, temperature_with(longest) - _TOLERANCE_C)
+        warmest = temperature_with(longest)
+        if warmest < warm_enough and minutes_away <= full_warm_up():
+            # Already late. Heat is felt after a delay, so waiting would look
+            # harmless here at every new plan, right up to the comfort time.
+            continue
+        needed = min(warm_enough, warmest - _TOLERANCE_C)
         low, high = 0, int(-(-longest // 5))
         while high - low > 1:
             middle = (low + high) // 2
