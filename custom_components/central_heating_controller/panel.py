@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from homeassistant.util.hass_dict import HassKey
 
 from .const import DOMAIN, MAX_BOOST_MINUTES, MIN_BOOST_MINUTES
 from .dashboard import dashboard
+from .past import async_past_day
 
 _FILES = Path(__file__).parent / "frontend"
 _FILES_URL = f"/{DOMAIN}_files"
@@ -36,7 +38,7 @@ async def async_setup_panel_files(hass: HomeAssistant) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(_FILES_URL, str(_FILES), cache_headers=True)]
     )
-    for command in (ws_subscribe, ws_set_mode, ws_boost, ws_set_times, ws_early_start):
+    for command in (ws_subscribe, ws_past_day, ws_set_mode, ws_boost, ws_set_times, ws_early_start):
         websocket_api.async_register_command(hass, command)
 
 
@@ -128,6 +130,19 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     connection.subscriptions[msg["id"]] = stop
     connection.send_result(msg["id"])
     send()
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/past_day", vol.Required("entry_id"): str,
+    vol.Required("date"): vol.All(str, vol.Coerce(date.fromisoformat)),
+})
+@websocket_api.async_response
+async def ws_past_day(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Answer with one of the last days."""
+    try:
+        connection.send_result(msg["id"], await async_past_day(_coordinator(hass, msg["entry_id"]), msg["date"]))
+    except (HomeAssistantError, ValueError) as err:
+        connection.send_error(msg["id"], "failed", str(err))
 
 
 @_command("set_mode", {vol.Required("mode"): vol.In(("auto", "away", "off"))})

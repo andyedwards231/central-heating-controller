@@ -91,7 +91,7 @@ async def test_early_start_sends_only_its_own_target(hass, environment):
     environment.reset_mock()
     await refresh(coordinator)
     assert temperatures(environment) == [18.5]
-    assert coordinator.data.result.reason == "intelligent_schedule"
+    assert coordinator.data.result.reason == "early_start"
     assert coordinator.data.smart_plan["preview"] is False
     assert coordinator.data.smart_readiness["control_state"] == "active"
     assert "smart_target" not in coordinator._async_temperature_forecast.await_args_list[0].kwargs

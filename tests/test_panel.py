@@ -243,7 +243,23 @@ async def test_costs_time_on_and_periods_add_up(hass, heating, freezer):
               datetime.fromtimestamp(p["end"], zone).strftime("%H:%M"), p["state"], p["day"])
              for p in data["periods"]]
     # The five-minute forecast steps from 12:02 are shown on the five minutes.
-    assert clock == [("07:00", "09:00", "done", "today"), ("17:00", "22:00", "next", "today")]
+    assert clock == [("17:00", "22:00", "next", "today")]
+
+
+async def test_only_the_last_seven_days_can_be_opened(hass, heating, hass_ws_client):
+    entry, _ = heating
+    client = await hass_ws_client(hass)
+    history = entry.runtime_data.coordinator.history
+    today = history.local_date(dt_util.utcnow())
+    for back in (0, 6):
+        day = (today - timedelta(days=back)).isoformat()
+        result = (await _ask(client, entry, "past_day", date=day))["result"]
+        # Nothing was recorded in this test home, which is not an error.
+        assert (result["date"], result["rows"], result["periods"]) == (day, [], [])
+    for back in (-1, 7):
+        answer = await _ask(client, entry, "past_day", date=(today - timedelta(days=back)).isoformat())
+        assert answer["error"]["message"] == "That day is not available"
+    assert (await _ask(client, entry, "past_day", date="yesterday"))["error"]["code"] == "invalid_format"
 
 
 V1_DATA = {"climate_entity": "climate.hallway", "person_entities": ["person.andy"], "home_zone_entity": "zone.home",

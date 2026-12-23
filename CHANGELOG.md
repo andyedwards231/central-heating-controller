@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.0 — 2026-12-23
+
+Look back over the last seven days. Arrows above the chart step a day at a time,
+and tapping a day in **Last 7 days** opens it.
+
+- When the boiler ran, for how long and what it cost.
+- Why: a comfort time, a boost, set by hand, nobody home and so on, and who was
+  thought to be home at the time.
+- Real inside, outside and target temperatures.
+
+Fixed: time on counted gentle heating as fully on. With a thermostat that reports
+heating in percent, an hour at 25% is now 15 minutes of the boiler running, not an
+hour. Days already recorded are corrected as well. Costs were always worked out
+this way and do not change.
+
+The next 24 hours no longer lists heating that has already finished today.
+
 ## 2.0.0 — 2026-12-23
 
 A new **Heating** screen, for phones and laptops. It appears in the sidebar by

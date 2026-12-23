@@ -7,7 +7,7 @@ from copy import deepcopy
 from functools import partial
 import json
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -99,7 +99,7 @@ from .models import (
 from .policy import evaluate_policy
 from .repairs import sync_missing_entity_issues
 from .readiness import evaluate_readiness
-from .replay import HISTORY_DAYS, async_recorded_states, replay, signal_from
+from .replay import HISTORY_DAYS, Signal, async_recorded_states, replay, signal_from
 from .storage import ControllerStore
 from .smart_schedule import HeatingTimes, full_week, plan_smart_schedule
 from .travel import destination_is_home, preheat_timing
@@ -848,17 +848,6 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
             zone = self.hass.states.get(config[CONF_HOME_ZONE])
         if not self._available(zone):
             return True
-        assert zone is not None
-        zone_candidates = {
-            candidate
-            for raw in (
-                config[CONF_HOME_ZONE],
-                config[CONF_HOME_ZONE].split(".", 1)[-1],
-                zone.attributes.get(ATTR_FRIENDLY_NAME),
-            )
-            if (candidate := _normalized_location(raw)) is not None
-        }
-
         any_valid = False
         for entity_id in config[CONF_PERSONS]:
             person = (
@@ -866,22 +855,28 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 if substitutions is not None and entity_id in substitutions
                 else self.hass.states.get(entity_id)
             )
-            if not self._available(person):
-                continue
-            assert person is not None
-            any_valid = True
-            latitude = _finite_float(person.attributes.get(ATTR_LATITUDE))
-            longitude = _finite_float(person.attributes.get(ATTR_LONGITUDE))
-            if latitude is not None and longitude is not None:
-                try:
-                    if in_zone(zone, latitude, longitude):
-                        return True
-                    continue
-                except KeyError, TypeError, ValueError:
-                    pass
-            if _normalized_location(person.state) in zone_candidates:
+            home = self.person_home(person, zone)
+            if home:
                 return True
+            any_valid = any_valid or home is not None
         return not any_valid
+
+    def person_home(self, person: State | None, zone: State | None) -> bool | None:
+        """Whether one live or recorded location is home, or None when unknown."""
+        if not self._available(person) or not self._available(zone):
+            return None
+        assert person is not None and zone is not None
+        latitude = _finite_float(person.attributes.get(ATTR_LATITUDE))
+        longitude = _finite_float(person.attributes.get(ATTR_LONGITUDE))
+        if latitude is not None and longitude is not None:
+            try:
+                return in_zone(zone, latitude, longitude)
+            except KeyError, TypeError, ValueError:
+                pass
+        home_zone = self.config[CONF_HOME_ZONE]
+        names = (home_zone, home_zone.split(".", 1)[-1], zone.attributes.get(ATTR_FRIENDLY_NAME))
+        return _normalized_location(person.state) in {
+            name for raw in names if (name := _normalized_location(raw)) is not None}
 
     def _learning_sources(self) -> list[str | None]:
         """Prevent coefficients learnt in one room being reused with different sensors."""
@@ -1186,7 +1181,10 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                 status = (ControllerStatus.PREHEATING if not occupied and target > settings.eco_temperature
                           else ControllerStatus.HIGH if target >= settings.high_temperature
                           else ControllerStatus.LOW if occupied else ControllerStatus.AWAY)
-                result = ControlResult(status, target, settings.active_hvac_mode, "intelligent_schedule")
+                # Warmer than the comfort times ask for right now: getting ready.
+                early = occupied and target > (result.target_temperature or target)
+                result = ControlResult(status, target, settings.active_hvac_mode,
+                                       "early_start" if early else "intelligent_schedule")
                 state = replace(state, result=result)
         if defer_control:
             # Only the chosen policy is scored; counterfactual preview forecasts
@@ -1768,48 +1766,22 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         """
         now = dt_util.utcnow()
         config = self.config
-        climate_id = config[CONF_CLIMATE]
-        demand_id = config.get(CONF_HEATING_ACTIVITY) or climate_id
-        outdoor_id = config.get(CONF_OUTDOOR_TEMP) or config.get(CONF_WEATHER)
         since = self.persistent_state.learning_since
         start = now - timedelta(days=HISTORY_DAYS)
-        relearn = self.forecast_accuracy.sample_count == 0 and outdoor_id is not None
+        relearn = (self.forecast_accuracy.sample_count == 0
+                   and bool(config.get(CONF_OUTDOOR_TEMP) or config.get(CONF_WEATHER)))
         try:
-            states = await async_recorded_states(
-                self.hass, list(dict.fromkeys(filter(None, (climate_id, demand_id, outdoor_id)))), start, now)
-            if not states:
+            signals, _ = await self.async_recorded_signals(start, now)
+            if not signals:
                 return
-            capabilities = self.data.temperature_capabilities if self.data else None
-            unit = capabilities.unit if capabilities else self.hass.config.units.temperature_unit
-
-            def number(state: State, attribute: str) -> float | None:
-                return _celsius(state.attributes.get(attribute), unit) if self._available(state) else None
-
-            def outside(state: State) -> float | None:
-                if not self._available(state):
-                    return None
-                if config.get(CONF_OUTDOOR_TEMP):
-                    return _celsius(state.state, state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
-                return _celsius(state.attributes.get("temperature"),
-                                state.attributes.get("temperature_unit") or self.hass.config.units.temperature_unit)
-
-            def heat(state: State) -> float | None:
-                value = self._demand_from(state)
-                return None if value is None else float(value)
-
-            demand = signal_from(states.get(demand_id, []), heat)
-            indoor = signal_from(states.get(climate_id, []), lambda s: number(s, ATTR_CURRENT_TEMPERATURE))
+            indoor, demand = signals["indoor"], signals["demand"]
             changed = self.history.fill_from(
                 now, demand, [row for row in indoor if row[1] is not None])
             if relearn and (since is None or since < now - timedelta(days=1)):
                 live = self._heating_demand(self._climate_state())
                 model, accuracy, outlook = await self.hass.async_add_executor_job(partial(
                     replay, max(start, since) if since else start, dt_util.utcnow(), self.time_zone,
-                    indoor=indoor, demand=demand,
-                    outdoor=signal_from(states.get(outdoor_id, []), outside),
-                    target=signal_from(states.get(climate_id, []),
-                                       lambda s: number(s, ATTR_TEMPERATURE) if s.state != "off" else None),
-                    modulating=not isinstance(live, bool),
+                    **signals, modulating=not isinstance(live, bool),
                 ))
                 if accuracy.sample_count > self.forecast_accuracy.sample_count:
                     self.thermal_model, self.forecast_accuracy = model, accuracy
@@ -1825,6 +1797,48 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         if changed and not self._shutting_down:
             self._learning_dirty = True
             await self.async_refresh()
+
+    async def async_recorded_signals(
+        self, start: datetime, end: datetime, others: Sequence[str] = ()
+    ) -> tuple[dict[str, Signal], dict[str, list[State]]]:
+        """Read past temperatures (°C) and heating demand from Home Assistant's history.
+
+        Both results are empty when it has none. ``others`` are further
+        entities whose recorded states are wanted as they are.
+        """
+        config = self.config
+        climate_id = config[CONF_CLIMATE]
+        demand_id = config.get(CONF_HEATING_ACTIVITY) or climate_id
+        outdoor_id = config.get(CONF_OUTDOOR_TEMP) or config.get(CONF_WEATHER)
+        states = await async_recorded_states(
+            self.hass, list(dict.fromkeys(filter(None, (climate_id, demand_id, outdoor_id, *others)))), start, end)
+        if not states:
+            return {}, {}
+        capabilities = self.data.temperature_capabilities if self.data else None
+        unit = capabilities.unit if capabilities else self.hass.config.units.temperature_unit
+
+        def number(state: State, attribute: str) -> float | None:
+            return _celsius(state.attributes.get(attribute), unit) if self._available(state) else None
+
+        def outside(state: State) -> float | None:
+            if not self._available(state):
+                return None
+            if config.get(CONF_OUTDOOR_TEMP):
+                return _celsius(state.state, state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
+            return _celsius(state.attributes.get("temperature"),
+                            state.attributes.get("temperature_unit") or self.hass.config.units.temperature_unit)
+
+        def heat(state: State) -> float | None:
+            value = self._demand_from(state)
+            return None if value is None else float(value)
+
+        climate = states.get(climate_id, [])
+        return {
+            "indoor": signal_from(climate, lambda s: number(s, ATTR_CURRENT_TEMPERATURE)),
+            "target": signal_from(climate, lambda s: number(s, ATTR_TEMPERATURE) if s.state != "off" else None),
+            "demand": signal_from(states.get(demand_id, []), heat),
+            "outdoor": signal_from(states.get(outdoor_id, []), outside) if outdoor_id else [],
+        }, states
 
     async def _async_temperature_forecast(
         self, now: datetime, state: ControllerState, climate: State | None,

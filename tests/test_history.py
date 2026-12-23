@@ -23,10 +23,11 @@ def test_adds_up_time_on_and_heat_asked_for() -> None:
     watch(history, MIDNIGHT + timedelta(hours=6), 60, 0.5)
     watch(history, MIDNIGHT + timedelta(hours=7, minutes=1), 59, 0.0)
     day = history.day(DAY)
-    assert day.on_minutes == 61
+    # Half power for an hour is a boiler that ran for half of it.
+    assert day.on_minutes == pytest.approx(30.5)
     assert day.demand_hours == pytest.approx(61 / 120)
     assert day.known_minutes == 120
-    assert [(run.start.hour, run.on_minutes) for run in day.runs] == [(6, 61)]
+    assert [(run.start.hour, run.end - run.start) for run in day.runs] == [(6, timedelta(minutes=61))]
 
 
 def test_short_pauses_join_and_long_ones_split_heating_periods() -> None:
@@ -38,7 +39,7 @@ def test_short_pauses_join_and_long_ones_split_heating_periods() -> None:
     assert len(runs) == 2
     # The pause is inside the period, but not counted as time on.
     assert (runs[0].end - runs[0].start) == timedelta(minutes=63)
-    assert runs[0].on_minutes == 52
+    assert runs[0].on_minutes == pytest.approx(52)
 
 
 def test_a_modulating_thermostat_barely_open_is_not_on() -> None:
@@ -52,8 +53,8 @@ def test_midnight_splits_heating_between_the_two_days() -> None:
     history = HeatingHistory(LONDON)
     summer = datetime(2026, 7, 1, 22, 30, tzinfo=timezone.utc)  # 23:30 in London
     watch(history, summer, 60, True)
-    assert history.day(date(2026, 7, 1)).on_minutes == 30
-    assert history.day(date(2026, 7, 2)).on_minutes == 30
+    assert history.day(date(2026, 7, 1)).on_minutes == pytest.approx(30)
+    assert history.day(date(2026, 7, 2)).on_minutes == pytest.approx(30)
 
 
 def test_missing_readings_are_unknown_rather_than_off_or_on() -> None:
@@ -91,8 +92,19 @@ def test_saving_and_loading_carries_on_without_a_gap() -> None:
     restored = HeatingHistory.from_dict(json.loads(json.dumps(history.to_dict())), LONDON, now)
     assert restored.to_dict() == history.to_dict()
     restored.observe(now, 0.4)
-    assert restored.day(DAY).on_minutes == 31
+    assert restored.day(DAY).on_minutes == pytest.approx(31 * 0.4)
     assert len(restored.day(DAY).runs) == 1
+
+
+def test_days_saved_by_2_0_0_are_corrected() -> None:
+    """It counted gentle heating as fully on, which made the days look long."""
+    start = MIDNIGHT + timedelta(hours=1)
+    saved = {"version": 1, "last": None, "days": {"2026-01-20": {
+        "known_minutes": 1440, "on_minutes": 660, "demand_hours": 2.2, "rate": 0.07,
+        "runs": [[start.isoformat(), (start + timedelta(hours=11)).isoformat(), 660, 2.2]]}}}
+    history = HeatingHistory.from_dict(saved, LONDON, MIDNIGHT + timedelta(hours=23))
+    assert history.day(DAY).on_minutes == pytest.approx(132)
+    assert history.day(DAY).demand_hours == 2.2
 
 
 @pytest.mark.parametrize("bad", [
@@ -128,12 +140,10 @@ def test_recorded_states_fill_only_the_days_that_know_less() -> None:
 def test_expected_heating_becomes_periods() -> None:
     points = [(MIDNIGHT + timedelta(minutes=5 * index), 0.5 if index < 12 else 0.0) for index in range(25)]
     end = MIDNIGHT + timedelta(hours=2)
-    # A power level of a half is on all the time; an on/off boiler is on half of it.
-    power, = expected_runs(points, MIDNIGHT, end, modulating=True)
-    switched, = expected_runs(points, MIDNIGHT, end, modulating=False)
-    assert (power.on_minutes, switched.on_minutes) == (60, 30)
-    assert power.demand_hours == switched.demand_hours == pytest.approx(0.5)
-    late, = expected_runs(points, MIDNIGHT + timedelta(minutes=48), end, modulating=True)
-    assert late.on_minutes == 12
-    assert expected_runs(points, MIDNIGHT + timedelta(hours=1), end, modulating=True) == []
-    assert expected_runs([], MIDNIGHT, end, modulating=True) == []
+    run, = expected_runs(points, MIDNIGHT, end)
+    assert run.on_minutes == pytest.approx(30)
+    assert run.end - run.start == timedelta(hours=1)
+    late, = expected_runs(points, MIDNIGHT + timedelta(minutes=48), end)
+    assert late.on_minutes == pytest.approx(6)
+    assert expected_runs(points, MIDNIGHT + timedelta(hours=1), end) == []
+    assert expected_runs([], MIDNIGHT, end) == []

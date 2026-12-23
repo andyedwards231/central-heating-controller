@@ -14,7 +14,6 @@ function snapshot(changes = {}) {
     forecast: Array.from({ length: 289 }, (_, i) => [NOW + i * 300, 18 + (i % 50) / 25, 4 + i / 100, i > 12 && i < 48 ? 20 : 17]),
     forecast_problem: null,
     periods: [
-      { start: NOW - 5 * HOUR, end: NOW - 4 * HOUR, minutes: 60, cost: 0.7, state: "done", day: "today" },
       { start: NOW + HOUR, end: NOW + 3 * HOUR, minutes: 120, cost: 1.4, state: "next", day: "today" },
     ],
     gas: { configured: true, known: true, so_far: 0.7, today: 2.1, yesterday: 2.8 },
@@ -35,7 +34,7 @@ function snapshot(changes = {}) {
 }
 const ui = (changes = {}) => ({
   tab: "now", view: "chart", boosts: false, hover: null, selected: [1, 0], changes: {}, width: 1000,
-  mode: null, early: null, problem: null, waiting: "", menuButton: false, ...changes,
+  mode: null, early: null, problem: null, waiting: "", menuButton: false, day: null, past: null, lost: null, ...changes,
 });
 
 test("numbers read naturally", () => {
@@ -196,4 +195,59 @@ test("boost shows a menu, then a button to stop it", () => {
   assert.match(panel.pageView(snapshot(), ui({ boosts: true })), /30 min.*1 hour.*2 hours/s);
   const on = panel.pageView(snapshot({ boost: { until: NOW + 1800, target: 21 } }), ui());
   assert.match(on, /Stop boost.*21° until 06:30/s);
+});
+
+const MIDNIGHT = NOW - 30 * HOUR;  // Monday 19 January
+const home = (kind, target, names = ["Andy"]) => ({ kind, target, home: names });
+const monday = (changes = {}) => ({
+  date: "2026-01-19", start: MIDNIGHT, end: MIDNIGHT + 24 * HOUR,
+  rows: Array.from({ length: 289 }, (_, i) => [MIDNIGHT + i * 300, 18, 4, 17, i >= 72 && i < 84 ? 1 : i >= 84 && i < 96 ? 0.25 : 0]),
+  periods: [
+    { start: MIDNIGHT + 6 * HOUR, end: MIDNIGHT + 7 * HOUR, minutes: 60, cost: 0.7, why: home("comfort", 20) },
+    { start: MIDNIGHT + 7 * HOUR, end: MIDNIGHT + 8 * HOUR, minutes: 15, cost: 0.18, why: home("nobody_home", 14, []) },
+  ],
+  ...changes,
+});
+
+test("the reason for heating is said in plain words", () => {
+  assert.deepEqual(panel.whyText(home("comfort", 20)), ["Comfort time, 20°", "Andy was home"]);
+  assert.deepEqual(panel.whyText(home("night", 16.5, ["Andy", "Sam", "Jo"])), ["Night, 16.5°", "Andy, Sam and Jo were home"]);
+  assert.deepEqual(panel.whyText(home("nobody_home", 14, [])), ["Nobody home, keeping 14°", ""]);
+  assert.deepEqual(panel.whyText(home("daytime", 18, null)), ["Daytime, 18°", "Location unknown, so treated as home"]);
+  assert.deepEqual(panel.whyText(null), ["", ""]);
+});
+
+test("days are named the way people say them", () => {
+  const names = ["2026-01-20", "2026-01-19", "2026-01-18"].map((d) => panel.dayName(d, snapshot()));
+  assert.deepEqual(names, ["Today", "Yesterday", "Sunday 18 January"]);
+});
+
+test("the boiler area is as tall as the share of time it ran", () => {
+  assert.equal(panel.firing(monday(), 100).match(/M/g).length, 1);
+  assert.match(panel.firing(monday(), 100), /^M250\.0 100V0\.0H253\.5/);
+  assert.match(panel.firing(monday(), 100), /V75\.0H333\.3V100Z$/);
+  assert.equal(panel.firing(monday({ rows: [] }), 100), "");
+});
+
+test("a past day shows its chart, its totals and why the heating was on", () => {
+  const view = (changes) => panel.nowView(snapshot(), ui({ day: "2026-01-19", past: monday(), ...changes }));
+  const chart = view();
+  for (const text of ["Yesterday", "06:00 – 07:00", "Comfort time, 20°", "Andy was home", "Nobody home, keeping 14°", "£0.18"]) {
+    assert.ok(chart.includes(text), text);
+  }
+  assert.ok(chart.includes("data-plot") && !view({ view: "list" }).includes("data-plot"));
+  assert.ok(view({ hover: 0.3 }).includes("Boiler on 25% of the time"));
+  // Another day's answer is never shown under this day's name.
+  assert.ok(!view({ day: "2026-01-18" }).includes("06:00 – 07:00"));
+  assert.ok(view({ past: null, lost: "Try again" }).includes("Try again"));
+  assert.ok(view({ past: monday({ rows: [], periods: [] }) }).includes("The heating wasn’t on"));
+  assert.ok(!view({ past: monday({ periods: [{ ...monday().periods[0], why: home("comfort", 20, ["<b>x"]) }] }) }).includes("<b>x"));
+});
+
+test("the arrows stop at the oldest day and at the next 24 hours", () => {
+  const arrows = (day) => [...panel.nowView(snapshot(), ui({ day })).matchAll(/data-do="day" data-value="([^"]*)" aria-label="Day (?:before|after)"( disabled)?/g)]
+    .map((m) => (m[2] ? "stop" : m[1]));
+  assert.deepEqual(arrows(null), ["2026-01-20", "stop"]);
+  assert.deepEqual(arrows("2026-01-20"), ["2026-01-19", ""]);
+  assert.deepEqual(arrows("2026-01-14"), ["stop", "2026-01-15"]);
 });

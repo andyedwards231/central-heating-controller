@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -11,10 +12,9 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import CONF_GAS_CONSUMPTION, CONF_GAS_RATE, CONF_WEATHER
 from .coordinator import ControllerCoordinator
-from .history import ON_THRESHOLD, HeatingRun, add_to_runs, expected_runs
+from .history import ON_THRESHOLD, PAST_DAYS, HeatingRun, add_to_runs, expected_runs
 from .models import ControllerStatus
 
-_COST_DAYS = 7
 _LEARNING_STEPS = (
     ("warm_ups", ("thermal_windows", "model_score")),
     ("response", ("heating_response",)),
@@ -51,61 +51,73 @@ def _tidy(at: datetime, now: datetime) -> datetime:
     return max(now, at.replace(minute=at.minute // 5 * 5, second=0, microsecond=0)) if at > now else at
 
 
-def dashboard(coordinator: ControllerCoordinator) -> dict[str, Any]:
-    """Return one JSON-ready snapshot for the Heating screen."""
-    now = dt_util.utcnow()
-    state = coordinator.data
-    unit = (state.temperature_capabilities.unit if state.temperature_capabilities
-            else coordinator.hass.config.units.temperature_unit)
+def native_unit(coordinator: ControllerCoordinator) -> tuple[str, Callable[[float | None], float | None]]:
+    """Return the thermostat's unit and a way to turn °C into it."""
+    capabilities = coordinator.data.temperature_capabilities
+    unit = capabilities.unit if capabilities else coordinator.hass.config.units.temperature_unit
 
     def native(celsius: float | None) -> float | None:
         if celsius is None:
             return None
         return round(TemperatureConverter.convert(celsius, "°C", unit), 2)
 
-    history = coordinator.history
+    return unit, native
+
+
+def costing(coordinator: ControllerCoordinator) -> Callable[..., float | None]:
+    """Return a way to price heating, at a day's own rate when it is known."""
     kw = coordinator.heating_cost_model.gas_kwh_per_demand_hour
     price = coordinator.gas_rate()
-    has_gas = bool(coordinator.config.get(CONF_GAS_RATE) and coordinator.config.get(CONF_GAS_CONSUMPTION))
 
     def cost(demand_hours: float, rate: float | None = None) -> float | None:
         rate = rate or price
         return round(demand_hours * kw * rate, 2) if kw is not None and rate is not None else None
 
+    return cost
+
+
+def dashboard(coordinator: ControllerCoordinator) -> dict[str, Any]:
+    """Return one JSON-ready snapshot for the Heating screen."""
+    now = dt_util.utcnow()
+    state = coordinator.data
+    unit, native = native_unit(coordinator)
+    history = coordinator.history
+    cost = costing(coordinator)
+    has_gas = bool(coordinator.config.get(CONF_GAS_RATE) and coordinator.config.get(CONF_GAS_CONSUMPTION))
+
     today = history.local_date(now)
     midnight = history.day_start(today + timedelta(days=1))
     horizon = now + timedelta(hours=24)
     expected = _points(coordinator._cost_forecast)
-    modulating = coordinator.thermal_model.modulating
     demand = coordinator.current_heating_demand_percent()
     heating_now = demand is not None and demand / 100 >= ON_THRESHOLD
 
     record = history.day(today)
-    remaining = expected_runs(expected, now, midnight, modulating=modulating)
+    remaining = expected_runs(expected, now, midnight)
     rest_minutes = sum(run.on_minutes for run in remaining)
     rest_demand = sum(
         max(0.0, value) * max(0.0, (min(right, midnight) - max(left, now)).total_seconds()) / 3600
         for (left, value), (right, _) in zip(expected, expected[1:]) if left < midnight and right > now
     )
 
-    # One list: what today has done, what is on now, and what comes next.
-    done = [HeatingRun(run.start, run.end, run.on_minutes, run.demand_hours) for run in record.runs]
-    coming = expected_runs(expected, now, expected[-1][0] if expected else now, modulating=modulating)
-    spans = list(done)
+    # What is on now, from when it started, and what comes next.
+    recent = now - timedelta(minutes=2)
+    spans = [HeatingRun(run.start, run.end, run.demand_hours)
+             for run in record.runs[-1:] if run.end >= now or heating_now and run.end > recent]
+    coming = expected_runs(expected, now, expected[-1][0] if expected else now)
     for run in coming:
-        if run.start < horizon and (run.on_minutes >= 5 or run.start <= now):
-            add_to_runs(spans, _tidy(run.start, now), _tidy(run.end, now), run.on_minutes, run.demand_hours)
+        if run.start < horizon and (run.on_minutes >= 2 or run.start <= now):
+            add_to_runs(spans, _tidy(run.start, now), _tidy(run.end, now), run.demand_hours)
     tomorrow = midnight
     periods = [{
         "start": _seconds(run.start), "end": _seconds(run.end),
         "minutes": round(run.on_minutes), "cost": cost(run.demand_hours),
         "day": "today" if run.start < tomorrow else "tomorrow",
-        "state": "done" if run.end < now and not (run.end > now - timedelta(minutes=2) and heating_now)
-                 else "now" if run.start <= now else "next",
+        "state": "now" if run.start <= now else "next",
     } for run in spans if run.end - run.start >= timedelta(minutes=5) or run.end >= now]
 
     days = []
-    for back in range(_COST_DAYS - 1, -1, -1):
+    for back in range(PAST_DAYS - 1, -1, -1):
         day = today - timedelta(days=back)
         entry = history.day(day)
         known = entry.known_minutes > 60 or back == 0
@@ -144,7 +156,7 @@ def dashboard(coordinator: ControllerCoordinator) -> dict[str, Any]:
         "periods": periods,
         "gas": {
             "configured": has_gas,
-            "known": kw is not None and price is not None,
+            "known": cost(0) is not None,
             "so_far": cost(record.demand_hours, record.rate),
             "today": cost(record.demand_hours + rest_demand, record.rate),
             "yesterday": days[-2]["cost"],

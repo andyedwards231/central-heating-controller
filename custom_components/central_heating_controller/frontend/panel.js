@@ -13,6 +13,8 @@ const ICONS = {
   times: "M12 7v5l3 2M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z",
   learning: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   menu: "M4 7h16M4 12h16M4 17h16",
+  back: "M15 5 8 12l7 7",
+  forward: "M9 5l7 7-7 7",
 };
 const TABS = [["now", "Now"], ["times", "Comfort times"], ["learning", "Learning"]];
 const MODES = [["auto", "Auto"], ["away", "Away"], ["off", "Off"]];
@@ -137,11 +139,11 @@ export function path(points, y, { height, steps = false }) {
 }
 
 /** Hour marks every three hours by the home's clock. */
-export function hourMarks(now, zone, width) {
+export function hourMarks(start, zone, width, length = DAY_SECONDS) {
   const marks = [];
-  for (let t = Math.ceil(now / 1800) * 1800; t < now + DAY_SECONDS; t += 1800) {
+  for (let t = Math.ceil(start / 1800) * 1800; t < start + length; t += 1800) {
     const text = clock(t, zone);
-    const x = (t - now) / DAY_SECONDS;
+    const x = (t - start) / length;
     if (text.endsWith(":00") && Number(text.slice(0, 2)) % 3 === 0 && x * width > 56 && (1 - x) * width > 18) {
       marks.push({ x, text, minor: Number(text.slice(0, 2)) % 6 !== 0 });
     }
@@ -149,14 +151,18 @@ export function hourMarks(now, zone, width) {
   return marks;
 }
 
-/** Heating periods inside the next 24 hours, with labels that do not collide. */
-export function bands(data, width) {
-  const shown = data.periods
-    .filter((p) => p.end > data.now && p.start < data.now + DAY_SECONDS)
+/** What the chart covers: the next 24 hours, or one past day. */
+const spanOf = (data, past) => (past ? [past.start, past.end - past.start] : [data.now, DAY_SECONDS]);
+
+/** Heating periods on the chart, with labels that do not collide. */
+export function bands(data, width, past = null) {
+  const [start, length] = spanOf(data, past);
+  const shown = (past ?? data).periods
+    .filter((p) => p.end > start && p.start < start + length)
     .map((p) => ({
-      from: Math.max(0, (p.start - data.now) / DAY_SECONDS),
-      to: Math.min(1, (p.end - data.now) / DAY_SECONDS),
-      start: clock(p.start, data.time_zone), end: clock(p.end, data.time_zone), running: p.start <= data.now,
+      from: Math.max(0, (p.start - start) / length),
+      to: Math.min(1, (p.end - start) / length),
+      start: clock(p.start, data.time_zone), end: clock(p.end, data.time_zone), running: !past && p.start <= data.now,
     }));
   shown.forEach((band, i) => {
     const room = ((i < shown.length - 1 ? shown[i + 1].from : 1) - band.from) * width;
@@ -168,7 +174,46 @@ export function bands(data, width) {
   return shown;
 }
 
+/** The share of each five minutes the boiler ran, as an area from the bottom up. */
+export function firing(past, height) {
+  const at = (seconds) => ((seconds - past.start) / (past.end - past.start) * 1000).toFixed(1);
+  let d = "";
+  past.rows.forEach(([time, , , , share], i) => {
+    const next = past.rows[i + 1];
+    if (!share || !next) return;
+    const follows = past.rows[i - 1]?.[4] > 0;
+    d += `${follows ? "" : `M${at(time)} ${height}`}V${((1 - share) * height).toFixed(1)}H${at(next[0])}`;
+    if (!next[4]) d += `V${height}Z`;
+  });
+  return d;
+}
+
 /* ---------- What to say ---------- */
+
+/** "Today", "Yesterday" or "Monday 21 December". */
+export function dayName(date, data) {
+  const back = data.days.length - 1 - data.days.findIndex((d) => d.date === date);
+  if (back < 2) return back ? "Yesterday" : "Today";
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" })
+    .format(new Date(`${date}T12:00:00Z`)).replace(",", "");
+}
+
+const KINDS = {
+  boost: "Boost", by_hand: "Set by hand", arriving: "Warming up for your arrival", nobody_home: "Nobody home",
+  away: "Away", comfort: "Comfort time", early: "Early start", night: "Night", daytime: "Daytime", off: "Set to off",
+};
+
+/** Why the heating was on: ["Comfort time, 20°", "Andy was home"]. */
+export function whyText(why) {
+  if (!why) return ["", ""];
+  const { kind, target, home } = why;
+  const holding = ["nobody_home", "away"].includes(kind) ? "keeping " : "";
+  const what = `${KINDS[kind]}${has(target) ? `, ${holding}${degrees(target)}` : ""}`;
+  if (home === null) return [what, "Location unknown, so treated as home"];
+  if (!home.length) return [what, ""];
+  const names = home.length > 1 ? `${home.slice(0, -1).join(", ")} and ${home.at(-1)}` : home[0];
+  return [what, `${names} ${home.length > 1 ? "were" : "was"} home`];
+}
 
 export function statusText(data) {
   const running = data.periods.find((p) => p.state === "now");
@@ -247,40 +292,44 @@ function topView(ui, data) {
   </div>`;
 }
 
-export function chartView(data, ui) {
-  const rows = data.forecast;
+/** The temperatures and heating of the next 24 hours, or of a past day. */
+export function chartView(data, ui, past = null) {
+  const rows = past ? past.rows : data.forecast;
   if (!rows.length) {
-    return `<div class="empty">${esc(data.forecast_problem === "no_weather"
-      ? "Choose a weather forecast in this integration’s settings to see the next 24 hours."
-      : data.forecast_problem)}</div>`;
+    return `<div class="empty">${esc(past ? "Home Assistant has no temperatures for this day."
+      : data.forecast_problem === "no_weather"
+        ? "Choose a weather forecast in this integration’s settings to see the next 24 hours."
+        : data.forecast_problem)}</div>`;
   }
-  const at = (seconds) => (seconds - data.now) / DAY_SECONDS;
+  const [start, length] = spanOf(data, past);
+  const at = (seconds) => (seconds - start) / length;
   const inside = scale(rows.flatMap((r) => [r[1], r[3]]));
   const outside = scale(rows.map((r) => r[2]), { above: 0.12, below: 0.12, lines: 2 });
   const line = (column) => rows.map((r) => [Math.min(1, Math.max(0, at(r[0]))), r[column]]);
-  const heat = bands(data, ui.width);
+  const heat = bands(data, ui.width, past);
   const shade = (height) => heat.map((b) =>
     `M${(b.from * 1000).toFixed(1)} 0H${(b.to * 1000).toFixed(1)}V${height}H${(b.from * 1000).toFixed(1)}Z`).join("");
   const grid = (range, height) => range.ticks.map((t) => `M0 ${(range.y(t) * height).toFixed(1)}H1000`).join("");
   const labels = (range) => range.ticks.map((t) =>
     `<span style="top:${(range.y(t) * 100).toFixed(2)}%">${t}°</span>`).join("");
   let tip = "";
-  if (has(ui.hover)) {
-    const when = data.now + ui.hover * DAY_SECONDS;
+  const when = start + ui.hover * length;
+  if (has(ui.hover) && when <= rows.at(-1)[0] + 300) {
     const row = rows.reduce((best, r) => (Math.abs(r[0] - when) < Math.abs(best[0] - when) ? r : best));
     const left = `${(ui.hover * 100).toFixed(2)}%`;
     tip = `<div class="cursor" style="left:${left}"></div>
       <div class="tip" style="left:${left};transform:translateX(${ui.hover > 0.6 ? "calc(-100% - 10px)" : "10px"})">
       <b>${clock(when, data.time_zone)}</b><span>Inside ${degrees(row[1], true)}</span>
-      <span>Target ${degrees(row[3])}</span><span>Outside ${degrees(row[2], true)}</span></div>`;
+      <span>Target ${degrees(row[3])}</span><span>Outside ${degrees(row[2], true)}</span>${past ? firedText(past, when) : ""}</div>`;
   }
+  const period = past ? dayName(past.date, data).toLowerCase() : "the next 24 hours";
   const spoken24 = heat.length
-    ? `Heating likely ${heat.map((b) => `${b.running ? "now" : b.start} to ${b.end}`).join(" and ")}.` : "No heating likely.";
+    ? `${past ? "Heating on" : "Heating likely"} ${heat.map((b) => `${b.running ? "now" : b.start} to ${b.end}`).join(" and ")}.` : past ? "No heating." : "No heating likely.";
   return `<div class="chart">
     <div class="scale plot">${labels(inside)}</div>
     <div class="plot area" data-plot>
-      <svg viewBox="0 0 1000 300" preserveAspectRatio="none" role="img" aria-label="Inside temperature and target for the next 24 hours. ${spoken24}">
-        <path d="${shade(300)}" fill="#FFE1C7"/><path d="${grid(inside, 300)}" class="grid"/>
+      <svg viewBox="0 0 1000 300" preserveAspectRatio="none" role="img" aria-label="Inside temperature and target for ${esc(period)}. ${spoken24}">
+        <path d="${shade(300)}" fill="#FFE1C7"/>${past ? `<path d="${firing(past, 300)}" fill="#FFBE8A"/>` : ""}<path d="${grid(inside, 300)}" class="grid"/>
         <path d="${path(line(3), inside.y, { height: 300, steps: true })}" class="target"/>
         <path d="${path(line(1), inside.y, { height: 300 })}" class="inside"/>
       </svg>
@@ -288,24 +337,52 @@ export function chartView(data, ui) {
       ${tip}
     </div>
     ${outside ? `<div class="scale lane">${labels(outside)}</div>
-    <svg class="lane" viewBox="0 0 1000 90" preserveAspectRatio="none" role="img" aria-label="Outside temperature for the next 24 hours">
+    <svg class="lane" viewBox="0 0 1000 90" preserveAspectRatio="none" role="img" aria-label="Outside temperature for ${esc(period)}">
       <path d="${shade(90)}" fill="#FFE1C7"/><path d="${grid(outside, 90)}" class="grid"/>
       <path d="${path(line(2), outside.y, { height: 90 })}" class="outside"/>
     </svg>` : ""}
     <span></span>
-    <div class="hours"><b>Now</b>${hourMarks(data.now, data.time_zone, ui.width).map((m) =>
+    <div class="hours"><b>${past ? "00:00" : "Now"}</b>${hourMarks(start, data.time_zone, ui.width, length).map((m) =>
       `<span class="${m.minor ? "minor" : ""}" style="left:${(m.x * 100).toFixed(2)}%">${m.text}</span>`).join("")}</div>
   </div>`;
 }
 
+function firedText(past, when) {
+  const share = past.rows.findLast((r) => r[0] <= when)?.[4];
+  const [what, who] = whyText(past.periods.find((p) => p.start <= when && when < p.end)?.why);
+  const fired = !has(share) ? "" : share < 0.05 ? "Boiler off"
+    : share > 0.95 ? "Boiler on" : `Boiler on ${Math.round(share * 100)}% of the time`;
+  return [fired, what, who].filter(Boolean).map((text) => `<span>${esc(text)}</span>`).join("");
+}
+
 export function listView(data) {
-  if (!data.periods.length) return '<div class="empty">No heating today, and none expected in the next 24 hours.</div>';
-  const words = { done: "done", now: "on now", next: "" };
+  if (!data.periods.length) return '<div class="empty">No heating expected in the next 24 hours.</div>';
+  const words = { now: "on now", next: "" };
   return `<div class="list">${data.periods.map((p) => `<div class="row">
     <div><b>${clock(p.start, data.time_zone)} – ${clock(p.end, data.time_zone)}</b>
       <span>${[cap(p.day), words[p.state]].filter(Boolean).join(", ")}</span></div>
     <strong>${hoursMinutes(p.minutes)}</strong>${data.gas.known ? `<span class="cost">${pounds(p.cost)}</span>` : ""}
   </div>`).join("")}</div>`;
+}
+
+/** When the boiler ran on a past day, for how long, and why. */
+export function pastList(past, data) {
+  if (!past.periods.length) return '<div class="empty small">The heating wasn’t on.</div>';
+  return `<div class="list">${past.periods.map((p) => {
+    const [what, who] = whyText(p.why);
+    return `<div class="row"><div><b>${clock(p.start, data.time_zone)} – ${clock(p.end, data.time_zone)}</b>
+      <span>${esc(what)}</span>${who ? `<span class="who">${esc(who)}</span>` : ""}</div>
+      <strong>${hoursMinutes(p.minutes)}</strong>${data.gas.known ? `<span class="cost">${pounds(p.cost)}</span>` : ""}</div>`;
+  }).join("")}</div>`;
+}
+
+/** Arrows that step a day at a time: … yesterday, today, the next 24 hours. */
+function dayPicker(data, ui) {
+  const at = ui.day ? data.days.findIndex((d) => d.date === ui.day) : data.days.length;
+  const arrow = (to, shape, name) => `<button data-do="day" data-value="${data.days[to]?.date ?? ""}" aria-label="${name}"${
+    to < 0 || to > data.days.length ? " disabled" : ""}>${icon(ICONS[shape])}</button>`;
+  return `<div class="picker">${arrow(at - 1, "back", "Day before")}<strong aria-live="polite">${
+    ui.day ? dayName(ui.day, data) : "Next 24 hours"}</strong>${arrow(at + 1, "forward", "Day after")}</div>`;
 }
 
 function compare(title, soFar, today, yesterday, format) {
@@ -323,7 +400,7 @@ function compare(title, soFar, today, yesterday, format) {
   </div>`;
 }
 
-export function weekView(data) {
+export function weekView(data, day = null) {
   const money = data.days.some((d) => has(d.cost));
   const values = data.days.map((d) => (money ? d.cost : d.minutes));
   const known = values.filter(has);
@@ -333,14 +410,32 @@ export function weekView(data) {
   const small = (v) => (money ? v.toFixed(2) : v < 60 ? `${Math.round(v)}m` : `${Math.round(v / 6) / 10}h`);
   return `<div class="card stack week">
     <div class="between"><span class="quiet">Last 7 days</span><strong>${money ? pounds(total) : hoursMinutes(total)}</strong></div>
-    <div class="columns">${data.days.map((d, i) => `<div><b>${has(values[i]) ? small(values[i]) : "–"}</b>
+    <div class="columns">${data.days.map((d, i) => `<button data-do="day" data-value="${d.date}" data-top="1" aria-pressed="${d.date === day}" aria-label="Show ${dayName(d.date, data)}"><b>${has(values[i]) ? small(values[i]) : "–"}</b>
       <i class="${i === data.days.length - 1 ? "today" : ""}" style="height:${has(values[i]) ? Math.max(2, values[i] / most * 72).toFixed(0) : 0}px"></i>
-      <span>${name(d.date)}</span></div>`).join("")}</div>
+      <span>${name(d.date)}</span></button>`).join("")}</div>
   </div>`;
 }
 
 export function nowView(data, ui) {
   const status = statusText(data);
+  const day = ui.day && data.days.find((d) => d.date === ui.day);
+  const past = day && ui.past?.date === ui.day ? ui.past : null;
+  const last = day === data.days.at(-1);
+  const key = (colour, name) => `<span><i style="background:${colour}"></i>${name}</span>`;
+  const views = segment([["chart", "Chart"], ["list", "List"]], ui.view, "view", "Show as");
+  if (day) {
+    const cost = last ? data.gas.so_far : day.cost;
+    return `<div class="card stack big">
+      <div class="head"><div class="readings">
+        <div><span>Boiler on</span><b class="first">${hoursMinutes(last ? data.on.so_far : day.minutes)}</b></div>
+        ${has(cost) ? `<div><span>Gas</span><b>${pounds(cost)}</b></div>` : ""}</div>
+        <div class="side">${views}</div></div>
+      <div class="between wrap centre">${dayPicker(data, ui)}${past && ui.view === "chart" && past.rows.length ? `<span class="keys">
+        ${key("#C2410C", "Inside")}${key("#14211F", "Target")}${key("#2F6FDB", "Outside")}${key("#FFBE8A;height:14px", "Boiler")}</span>` : ""}</div>
+      ${past ? `${ui.view === "chart" ? chartView(data, ui, past) : ""}${pastList(past, data)}`
+        : `<div class="empty tall">${esc(ui.lost ?? "")}</div>`}
+    </div>${cardsView(data, ui)}`;
+  }
   return `<div class="card stack big">
     <div class="head">
       <div class="readings">
@@ -350,16 +445,20 @@ export function nowView(data, ui) {
       </div>
       <div class="side">
         <div class="status">${status.warm ? "<i></i>" : ""}${status.text}${status.resume ? '<button class="soft" data-do="mode" data-value="auto">Resume</button>' : ""}</div>
-        ${segment([["chart", "Chart"], ["list", "List"]], ui.view, "view", "Show as")}
+        ${views}
       </div>
     </div>
+    ${dayPicker(data, ui)}
     ${ui.view === "list" ? listView(data) : chartView(data, ui)}
-  </div>
-  <div class="cards">
+  </div>${cardsView(data, ui)}`;
+}
+
+function cardsView(data, ui) {
+  return `<div class="cards">
     ${data.gas.configured ? (data.gas.known ? compare("Gas today", data.gas.so_far, data.gas.today, data.gas.yesterday, pounds)
       : `<div class="card stack"><div class="quiet">Gas today</div><div class="wait">Needs a few more days of gas readings</div></div>`) : ""}
-    ${compare("Heating on today", data.on.so_far, data.on.today, data.on.yesterday, hoursMinutes)}
-    ${weekView(data)}
+    ${compare("Boiler on today", data.on.so_far, data.on.today, data.on.yesterday, hoursMinutes)}
+    ${weekView(data, ui.day)}
   </div>`;
 }
 
@@ -544,7 +643,11 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
 .tip{position:absolute;top:8px;background:#14211F;color:#fff;border-radius:12px;padding:10px 14px;pointer-events:none;white-space:nowrap;z-index:2;display:flex;flex-direction:column}
 .hours{position:relative;height:20px;margin-top:8px}.hours span{position:absolute;transform:translateX(-50%)}.hours b{color:#14211F}
 .empty{min-height:160px;display:grid;place-items:center;text-align:center;color:#4A5956;padding:24px}
-.empty.small{min-height:120px}
+.empty.small{min-height:120px}.empty.tall{min-height:420px}
+.centre{align-items:center}
+.picker{display:flex;align-items:center;gap:4px;margin:-6px 0 -6px -10px}.picker button{width:44px;padding:0;display:grid;place-items:center}
+.picker strong{font-size:18px;font-weight:600}
+.row .who{display:block}
 .row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:16px;padding:16px 0;border-top:1px solid #DCE4E2;font-variant-numeric:tabular-nums}
 .row b{display:block;font-size:22px;font-weight:600}.row span{color:#4A5956}.row strong{font-weight:600}.row .cost{width:64px;text-align:right}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:20px;font-variant-numeric:tabular-nums}
@@ -555,7 +658,8 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
 .spent{background:#C2410C}.left{background:#FFD2AE}.past{background:#A9B8B4}
 .week{gap:12px}
 .columns{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;height:124px;text-align:center;font-size:14px}
-.columns>div{display:flex;flex-direction:column;justify-content:flex-end;gap:4px}
+.columns button{display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch;gap:4px;padding:0;min-width:0;border-radius:8px}
+.columns [aria-pressed=true] span{color:#14211F;font-weight:700;text-decoration:underline;text-underline-offset:3px}
 .columns b{font-weight:600}.columns i{background:#A9B8B4;border-radius:6px}.columns .today{background:#C2410C}.columns span{color:#4A5956}
 .times{display:flex;flex-direction:column;gap:10px}
 .day{display:flex;align-items:center;gap:12px}
@@ -593,7 +697,7 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
 .switch>i{flex:none;width:52px;height:32px;padding:4px;border-radius:16px;background:#8FA09C;transition:background .15s}
 .switch>i>i{display:block;width:24px;height:24px;border-radius:50%;background:#fff;transition:transform .15s}
 .switch[aria-checked=true]>i{background:#C2410C}.switch[aria-checked=true]>i>i{transform:translateX(20px)}
-.keys{display:flex;gap:18px;color:#4A5956}.keys span{display:flex;align-items:center;gap:8px}
+.keys{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;color:#4A5956}.keys span{display:flex;align-items:center;gap:8px}
 .yesterday svg{height:200px}.hours24{margin-top:8px}
 .facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}.facts .card{padding:20px}.facts b{font-size:28px;line-height:1.2}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:#14211F;color:#fff;border-radius:14px;padding:14px 18px;z-index:9;width:max-content;max-width:min(520px,calc(100% - 32px));font-weight:500}
@@ -607,6 +711,7 @@ h2{margin:0;font-size:26px;font-weight:700;line-height:1.15}
   .head{gap:14px}.readings{gap:10px 22px}.readings .first{font-size:48px}.readings b{font-size:26px}
   .side{width:100%;justify-content:space-between}
   .plot{height:230px}
+  .big .keys{gap:6px 12px;font-size:14px}.big .keys span{gap:6px}.big .keys i{width:14px}
   .name{width:36px}.day{gap:8px}.times{padding:14px 10px 18px 14px}.add{width:40px}
   .editor{gap:12px}.editor>strong{flex:1 1 100%}.edge{gap:2px;flex:1}.tools{gap:4px;font-size:15px}.tools button{padding:0 12px}.edge b{min-width:56px;font-size:20px;flex:1}
   .temp{padding:14px;grid-template-columns:minmax(0,1fr)}.pair button{flex:1}.temp b{font-size:28px}
@@ -657,6 +762,7 @@ export class HeatingPanel extends Base {
     this._ui = {
       tab: "now", view: "chart", boosts: false, hover: null, selected: [0, 0], changes: {}, width: 900,
       mode: null, early: null, problem: null, waiting: "", menuButton: false,
+      day: null, past: null, lost: null,
     };
     this._data = null;
     this._unsubscribe = null;
@@ -760,6 +866,9 @@ export class HeatingPanel extends Base {
 
   _receive(data) {
     this._data = data;
+    if (this._ui.day && !data.days.some((d) => d.date === this._ui.day)) this._ui.day = null;
+    // Today is still happening. Days that are over do not change.
+    if (this._ui.day === data.days.at(-1).date && data.now - (this._loaded ?? 0) >= 60) this._load();
     const [day, index] = this._ui.selected;
     if (!this._touched) {
       // Start on today, on the period that matters now or next.
@@ -810,14 +919,31 @@ export class HeatingPanel extends Base {
       if (this._ui.boosts) this._set({ boosts: false });
       return;
     }
-    const { do: action, value, by, day, index } = button.dataset;
+    const { do: action, value, by, day, index, top } = button.dataset;
     if (this._ui.boosts && action !== "boosts") this._ui.boosts = false;
-    this[`_do_${action}`]({ value, by: Number(by), day: Number(day), index: Number(index) });
+    this[`_do_${action}`]({ value, by: Number(by), day: Number(day), index: Number(index), top });
   }
 
   _do_sidebar() { this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); }
   _do_tab({ value }) { this._set({ tab: value, hover: null }); (this.ownerDocument.scrollingElement ?? this).scrollTo?.(0, 0); }
   _do_view({ value }) { this._set({ view: value, hover: null }); }
+  _do_day({ value, top }) {
+    this._set({ day: value || null, hover: null, lost: null });
+    if (value) this._load();
+    if (top) this._body.querySelector(".big")?.scrollIntoView({ block: "nearest" });
+  }
+
+  async _load() {
+    const { day } = this._ui;
+    this._loaded = this._data.now;
+    try {
+      const past = await this._hass.connection.sendMessagePromise({ type: `${DOMAIN}/past_day`, entry_id: this._entry, date: day });
+      if (this._ui.day === day) this._set({ past, lost: null });
+    } catch {
+      if (this._ui.day === day) this._set({ lost: "That day couldn’t be loaded. Try again." });
+    }
+  }
+
   _do_boosts() { this._set({ boosts: !this._ui.boosts }); }
 
   async _do_mode({ value }) {

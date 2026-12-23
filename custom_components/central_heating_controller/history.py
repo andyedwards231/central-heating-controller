@@ -7,13 +7,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from math import isfinite
 
-# Below this a modulating thermostat is idling, not asking for heat.
+# Below this a thermostat is idling, not asking for heat.
 ON_THRESHOLD = 0.05
 _KEEP_DAYS = 15
+# The days the screen shows, today included.
+PAST_DAYS = 7
 # A reading holds until the next one. Longer silences are left as unknown.
 _LONGEST_HOLD = timedelta(minutes=15)
 # Boilers cycle: pauses shorter than this belong to the same heating period.
-_JOIN_PAUSES = timedelta(minutes=20)
+JOIN_PAUSES = timedelta(minutes=20)
 _TEMPERATURE_SLOT = 10
 _OUTLOOK_SLOT = 30
 
@@ -34,8 +36,16 @@ class HeatingRun:
 
     start: datetime
     end: datetime
-    on_minutes: float
     demand_hours: float
+
+    @property
+    def on_minutes(self) -> float:
+        """How long the boiler ran.
+
+        A boiler is on or off. Heating at 25% means it runs for a quarter of
+        the time, not that it is on for all of it.
+        """
+        return self.demand_hours * 60
 
 
 @dataclass
@@ -43,38 +53,35 @@ class HeatingDay:
     """Totals for one local day."""
 
     known_minutes: float = 0.0
-    on_minutes: float = 0.0
     demand_hours: float = 0.0
     rate: float | None = None
     runs: list[HeatingRun] = field(default_factory=list)
 
+    @property
+    def on_minutes(self) -> float:
+        """How long the boiler ran, which is what its periods add up to."""
+        return sum(run.on_minutes for run in self.runs)
 
-def add_to_runs(runs: list[HeatingRun], start: datetime, end: datetime,
-                on_minutes: float, demand_hours: float) -> None:
+
+def add_to_runs(runs: list[HeatingRun], start: datetime, end: datetime, demand_hours: float) -> None:
     """Append a stretch of heating, joining it to the last one across a pause."""
-    if runs and start - runs[-1].end <= _JOIN_PAUSES:
+    if runs and start - runs[-1].end <= JOIN_PAUSES:
         runs[-1].end = max(runs[-1].end, end)
-        runs[-1].on_minutes += on_minutes
         runs[-1].demand_hours += demand_hours
     else:
-        runs.append(HeatingRun(start, end, on_minutes, demand_hours))
+        runs.append(HeatingRun(start, end, demand_hours))
 
 
 def expected_runs(
-    points: Sequence[tuple[datetime, float]], start: datetime, end: datetime, *, modulating: bool
+    points: Sequence[tuple[datetime, float]], start: datetime, end: datetime
 ) -> list[HeatingRun]:
-    """Turn forecast demand into heating periods between two times.
-
-    ``modulating`` says whether demand is a power level. For a boiler that is
-    only on or off, a demand of 0.25 means it runs for a quarter of the time.
-    """
+    """Turn forecast demand into heating periods between two times."""
     runs: list[HeatingRun] = []
     for (left, demand), (right, _) in zip(points, points[1:]):
         left, right = max(left, start), min(right, end)
         if right <= left or demand < ON_THRESHOLD:
             continue
-        minutes = (right - left).total_seconds() / 60
-        add_to_runs(runs, left, right, minutes if modulating else minutes * demand, minutes * demand / 60)
+        add_to_runs(runs, left, right, (right - left).total_seconds() / 3600 * demand)
     return runs
 
 
@@ -131,8 +138,7 @@ class HeatingHistory:
             record.known_minutes += minutes
             record.demand_hours += minutes / 60 * demand
             if demand >= ON_THRESHOLD:
-                record.on_minutes += minutes
-                add_to_runs(record.runs, start, until, minutes, minutes / 60 * demand)
+                add_to_runs(record.runs, start, until, minutes / 60 * demand)
             start = until
 
     def _prune(self, today: date) -> None:
@@ -178,16 +184,14 @@ class HeatingHistory:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "version": 1,
+            "version": 2,
             "last": [self._last[0].isoformat(), self._last[1]] if self._last else None,
             "days": {
                 day.isoformat(): {
                     "known_minutes": round(value.known_minutes, 2),
-                    "on_minutes": round(value.on_minutes, 2),
                     "demand_hours": round(value.demand_hours, 4),
                     "rate": value.rate,
-                    "runs": [[run.start.isoformat(), run.end.isoformat(),
-                              round(run.on_minutes, 2), round(run.demand_hours, 4)]
+                    "runs": [[run.start.isoformat(), run.end.isoformat(), round(run.demand_hours, 4)]
                              for run in value.runs],
                 }
                 for day, value in sorted(self.days.items())
@@ -200,9 +204,13 @@ class HeatingHistory:
 
     @classmethod
     def from_dict(cls, data: object, zone: tzinfo, now: datetime) -> HeatingHistory:
-        """Restore a snapshot, dropping anything that is not usable."""
+        """Restore a snapshot, dropping anything that is not usable.
+
+        Version 1 also stored minutes on, which counted gentle heating as fully
+        on. They are ignored: the demand beside them gives the right answer.
+        """
         history = cls(zone)
-        if not isinstance(data, Mapping) or data.get("version") != 1:
+        if not isinstance(data, Mapping) or data.get("version") not in (1, 2):
             return history
         today = history.local_date(now)
 
@@ -217,18 +225,18 @@ class HeatingHistory:
         for day, value in entries("days"):
             if not isinstance(value, Mapping):
                 continue
-            numbers = [_number(value.get(key)) for key in ("known_minutes", "on_minutes", "demand_hours")]
+            numbers = [_number(value.get(key)) for key in ("known_minutes", "demand_hours")]
             if any(number is None or number < 0 for number in numbers) or numbers[0] > 1505:
                 continue
             record = HeatingDay(*numbers, rate=_number(value.get("rate")))
             for run in value.get("runs") if isinstance(value.get("runs"), list) else ():
                 try:
                     start, end = (datetime.fromisoformat(item) for item in run[:2])
-                    minutes, hours = (_number(item) for item in run[2:4])
-                except (TypeError, ValueError):
+                    hours = _number(run[-1])
+                except (TypeError, ValueError, KeyError):
                     continue
-                if start.tzinfo and end.tzinfo and start < end and minutes is not None and hours is not None:
-                    record.runs.append(HeatingRun(start, end, minutes, hours))
+                if start.tzinfo and end.tzinfo and start < end and hours is not None and hours >= 0:
+                    record.runs.append(HeatingRun(start, end, hours))
             history.days[day] = record
         for name, store in (("temperatures", history.temperatures), ("outlooks", history.outlooks)):
             for day, rows in entries(name):

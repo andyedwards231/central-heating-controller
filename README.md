@@ -43,13 +43,21 @@ learn how the house heats, so it does not start from nothing.
 
 - **Now**: inside, target and outside temperatures, and a chart of the next 24
   hours with likely heating shaded. **List** shows the same as times. Below are
-  today's gas cost and heating time against yesterday, and the last seven days.
+  today's gas cost and boiler time against yesterday, and the last seven days.
+  The arrows above the chart go back a day at a time, up to seven days, to see
+  when the boiler ran, for how long, and why. Tapping a day below does the same.
 - **Comfort times**: drag a block to move it, or its ends to change the start or
   end. **+** adds a time. Copy a day to the weekdays or the whole week.
 - **Learning**: what has been learned, what is left, and yesterday's real
   temperature against the forecast.
 
 Auto, Away, Off and **Boost** are at the top of every page.
+
+**Boiler time** comes from the heating signal chosen in the settings. An on/off
+signal is counted as it is. A signal in percent is read as the share of time the
+boiler runs, so an hour at 25% counts as 15 minutes; that is an estimate, not a
+reading from the boiler. Past days come from Home Assistant's own history, which
+it normally keeps for ten days.
 
 ## Setup
 
