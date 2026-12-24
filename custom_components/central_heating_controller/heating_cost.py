@@ -6,6 +6,8 @@ baseline term that may include domestic hot water and other boiler losses.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from math import isfinite
@@ -44,6 +46,52 @@ def _number(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return result if isfinite(result) else None
+
+
+def half_hours(attributes: Mapping[str, object], at: datetime) -> list[dict[str, object]]:
+    """Return the finished half hours a gas sensor listed at one moment, in kWh.
+
+    Octopus calls readings estimated when it converted them between m³ and kWh.
+    That is only arithmetic, so they are as good as any other.
+    """
+    unit, charges = attributes.get("unit_of_measurement"), attributes.get("charges")
+    calorific = _number(attributes.get("calorific_value"))
+    # The volume correction and conversion printed on every UK gas bill.
+    factor = 1.0 if unit == "kWh" else 1.02264 * calorific / 3.6 if unit == "m³" and calorific else None
+    if factor is None or not isinstance(charges, list):
+        return []
+    found = []
+    for item in charges:
+        if not isinstance(item, dict):
+            continue
+        start, end = _time(item.get("start")), _time(item.get("end"))
+        # The latest half hour may be incomplete, and later ones are only placeholders.
+        if start is None or end is None or end > at - timedelta(minutes=30):
+            continue
+        gas = _number(item.get("consumption_kwh"))
+        if gas is None and (raw := _number(item.get("consumption"))) is not None:
+            gas = raw * factor
+        if gas is not None:
+            found.append({"start": start, "end": end, "consumption_kwh": gas})
+    return found
+
+
+def recorded_demand(signal: Sequence[tuple[datetime, float | None]]) -> Callable[[datetime, datetime], float | None]:
+    """Return a reader of the demand hours in any stretch of recorded history."""
+    times = [at for at, _ in signal]
+
+    def hours(start: datetime, end: datetime) -> float | None:
+        index = bisect_right(times, start) - 1
+        total, at = 0.0, start
+        while at < end:
+            if index < 0 or (demand := signal[index][1]) is None:
+                return None
+            until = min(end, times[index + 1]) if index + 1 < len(times) else end
+            total += demand * (until - at).total_seconds() / 3600
+            at, index = until, index + 1
+        return total
+
+    return hours
 
 
 class HeatingCostModel:
@@ -113,11 +161,16 @@ class HeatingCostModel:
         return sum((da + db) * 0.5 * (b - a).total_seconds() / 3600
                    for (a, da), (b, db) in zip(points, points[1:]))
 
-    def ingest(self, intervals: list[dict[str, object]], now: datetime) -> int:
+    def ingest(
+        self, intervals: list[dict[str, object]], now: datetime,
+        demand: Callable[[datetime, datetime], float | None] | None = None,
+    ) -> int:
         """Ingest historical half-hour gas intervals with complete demand data.
 
         Dictionaries require ``start``, ``end`` and ``consumption_kwh``. The
-        interval end must not be later than ``now``. Return newly stored rows.
+        interval end must not be later than ``now``. ``demand`` reads the demand
+        hours of an interval, when they come from somewhere other than what this
+        model observed itself. Return newly stored rows.
         """
         current = _time(now)
         if current is None or not isinstance(intervals, list):
@@ -139,7 +192,7 @@ class HeatingCostModel:
             previous = self._samples.get(key)
             if previous is not None and previous[2] == gas:
                 continue
-            demand_hours = self._integral(start, end)
+            demand_hours = (demand or self._integral)(start, end)
             if demand_hours is None:
                 continue
             duration = (end - start).total_seconds() / 3600

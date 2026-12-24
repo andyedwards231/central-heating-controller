@@ -2302,8 +2302,8 @@ async def test_heating_cost_filters_gas_and_passes_full_local_days(hass):
     coordinator.heating_cost_model = model
     result = await coordinator._async_heating_cost(NOW, hass.states.get("climate.hallway"))
     rows, stamp = model.ingest.call_args.args
-    assert len(rows) == 1
-    assert rows[0]["consumption_kwh"] == 1.2
+    # Unfinished half hours are left out; readings converted from m³ are not.
+    assert [(row["end"], row["consumption_kwh"]) for row in rows] == [(NOW - timedelta(minutes=90), 1.2)] * 2
     assert stamp == NOW
     today, tomorrow = model.predict_day.call_args_list
     assert today.args[0].hour == 0 and today.args[1].hour == 0

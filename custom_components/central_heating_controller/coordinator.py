@@ -82,7 +82,7 @@ from .const import (
     OPT_RESET_LEARNING_REQUESTED,
 )
 from .forecasting import ThermalForecaster
-from .heating_cost import HeatingCostModel
+from .heating_cost import HeatingCostModel, half_hours, recorded_demand
 from .forecast_accuracy import ForecastAccuracyTracker
 from .forecast_inputs import ForecastInputs, _celsius, outdoor_temperature
 from .history import HeatingHistory
@@ -252,6 +252,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         self.heating_cost_model = HeatingCostModel()
         self._cost_forecast = []
         self._cost_saved_at = None
+        self._gas_listed = False
         self.thermal_model = ThermalForecaster()
         self.forecast_inputs = ForecastInputs(hass)
         self.forecast_accuracy = ForecastAccuracyTracker()
@@ -1648,6 +1649,34 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         return [self.config.get(key) for key in
                 (CONF_CLIMATE, CONF_HEATING_ACTIVITY, CONF_GAS_CONSUMPTION, CONF_GAS_PREVIOUS_CONSUMPTION)]
 
+    def _gas_entities(self) -> list[str]:
+        """Return the gas use sensors, with the one that knows best last."""
+        return [entity_id for key in (CONF_GAS_CONSUMPTION, CONF_GAS_PREVIOUS_CONSUMPTION)
+                if (entity_id := self.config.get(key))]
+
+    def gas_missing(self) -> str | None:
+        """Return what keeps the cost of heating from being known, if anything."""
+        if self.gas_rate() is None:
+            return "price"
+        if self.heating_cost_model.gas_kwh_per_demand_hour is not None:
+            return None
+        fit = self.heating_cost_model.calibration()
+        if not fit["sample_count"] and not self._gas_listed:
+            return "readings"
+        return "days" if fit["reason"] == "insufficient_samples" else "unclear"
+
+    def _catch_up_gas(self, states: dict[str, list[State]], demand: Signal, since: datetime | None) -> int:
+        """Learn what heating costs from the gas readings Home Assistant kept."""
+        now = dt_util.utcnow()
+        found = {}
+        for entity_id in self._gas_entities():
+            for state in states.get(entity_id, []):
+                if self._available(state):
+                    for row in half_hours(state.attributes, state.last_updated):
+                        if since is None or row["start"] >= since:
+                            found[row["start"], row["end"]] = row  # a later reading corrects an earlier one
+        return self.heating_cost_model.ingest(list(found.values()), now, recorded_demand(demand))
+
     def gas_rate(self) -> float | None:
         """Return the gas price in pounds per kWh, when it is known."""
         state = self.hass.states.get(self.config.get(CONF_GAS_RATE) or "")
@@ -1667,25 +1696,11 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         demand = self._heating_demand(climate)
         self.heating_cost_model.observe(now, float(demand) if demand is not None else None)
         intervals = []
-        for key in (CONF_GAS_CONSUMPTION, CONF_GAS_PREVIOUS_CONSUMPTION):
-            source = self.hass.states.get(config.get(key, "")) if config.get(key) else None
-            if not self._available(source) or source is None:
-                continue
-            if source.attributes.get("unit_of_measurement") != "kWh" or source.attributes.get("is_estimated") is True:
-                continue
-            charges = source.attributes.get("charges", [])
-            if not isinstance(charges, list):
-                continue
-            for item in charges:
-                if not isinstance(item, dict):
-                    continue
-                start = dt_util.parse_datetime(str(item.get("start", "")))
-                end = dt_util.parse_datetime(str(item.get("end", "")))
-                # Ignore the latest/incomplete meter interval and future placeholder zeroes.
-                if start is None or end is None or start.tzinfo is None or end.tzinfo is None or end > now - timedelta(minutes=30):
-                    continue
-                intervals.append({"start": start, "end": end,
-                                  "consumption_kwh": _finite_float(item.get("consumption_kwh", item.get("consumption")))})
+        for entity_id in self._gas_entities():
+            source = self.hass.states.get(entity_id)
+            if source is not None and self._available(source):
+                intervals.extend(half_hours(source.attributes, now))
+        self._gas_listed = bool(intervals)
         self.heating_cost_model.ingest(intervals, now)
         rate = self.gas_rate()
         zone = self.time_zone
@@ -1777,7 +1792,7 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         """Fill what this integration missed from Home Assistant's own history.
 
         The daily record gets any time Home Assistant recorded but we did not
-        see. When nothing has been scored yet, which is the case after an
+        see, and the gas cost any half hour of gas use. When nothing has been scored yet, which is the case after an
         upgrade, the learning is replayed over the last days as well.
         """
         now = dt_util.utcnow()
@@ -1787,7 +1802,8 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
         relearn = (self.forecast_accuracy.sample_count == 0
                    and bool(config.get(CONF_OUTDOOR_TEMP) or config.get(CONF_WEATHER)))
         try:
-            signals, _ = await self.async_recorded_signals(start, now)
+            signals, states = await self.async_recorded_signals(
+                start, now, self._gas_entities() if config.get(CONF_GAS_RATE) else ())
             if not signals:
                 return
             indoor, demand = signals["indoor"], signals["demand"]
@@ -1807,6 +1823,9 @@ class ControllerCoordinator(DataUpdateCoordinator[ControllerState]):
                     changed = True
                     _LOGGER.info("Learned from the last %d days of history: %d windows, %d scores",
                                  HISTORY_DAYS, model.sample_count, accuracy.sample_count)
+            if learnt := self._catch_up_gas(states, demand, since):
+                changed = True
+                _LOGGER.info("Read %d past half hours of gas use from Home Assistant's history", learnt)
         except Exception:
             _LOGGER.warning("Could not read past heating from Home Assistant's history", exc_info=True)
             return

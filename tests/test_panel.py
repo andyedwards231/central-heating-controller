@@ -126,7 +126,7 @@ async def test_the_first_snapshot_has_everything_the_screen_draws(hass, heating,
     assert data["times"]["week"]["monday"] == [{"start": "07:00", "end": "09:00"},
                                                {"start": "17:00", "end": "22:00"}]
     assert len(data["days"]) == 7
-    assert data["gas"] == {"configured": False, "known": False, "so_far": None, "today": None, "yesterday": None}
+    assert data["gas"] == {"configured": False, "known": False, "missing": None, "so_far": None, "today": None, "yesterday": None}
     assert data["forecast_problem"] == "no_weather"
     assert [step["name"] for step in data["learning"]["steps"]] == [
         "warm_ups", "response", "holding", "ahead_1h", "ahead_6h", "ahead_24h"]

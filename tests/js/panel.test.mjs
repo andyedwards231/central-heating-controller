@@ -303,3 +303,10 @@ test("one room shows a day or a week, with low, average and high", () => {
   assert.ok(!view({ room: "b" }).includes("Humidity") && !view({ room: "c" }).includes("Temperature"));
   assert.ok(view({ room: "gone" }).includes("Warmest"));
 });
+
+test("a missing gas cost says what to do about it", () => {
+  const card = (missing) => panel.pageView(snapshot({ gas: { configured: true, known: false, missing, so_far: null, today: null, yesterday: null } }), ui());
+  for (const [missing, text] of [["price", "gas price isn’t available"], ["readings", "Current Accumulative Consumption Gas"], ["days", "a few more days"], ["unclear", "clearly enough"], [undefined, "a few more days"]]) {
+    assert.ok(card(missing).includes(text), String(missing));
+  }
+});

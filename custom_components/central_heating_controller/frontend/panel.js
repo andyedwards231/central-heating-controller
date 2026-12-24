@@ -470,10 +470,18 @@ export function nowView(data, ui) {
   </div>${cardsView(data, ui)}`;
 }
 
+/** Why the cost isn't known, in words that say what to do about it. */
+const GAS_MISSING = {
+  price: "The gas price isn’t available. Check the gas rate sensor in the settings.",
+  readings: "The gas sensor doesn’t list half-hourly use. Choose Octopus’s Current Accumulative Consumption Gas in the settings.",
+  days: "Needs a few more days of gas readings",
+  unclear: "Gas use doesn’t follow the heating clearly enough yet",
+};
+
 function cardsView(data, ui) {
   return `<div class="cards">
     ${data.gas.configured ? (data.gas.known ? compare("Gas today", data.gas.so_far, data.gas.today, data.gas.yesterday, pounds)
-      : `<div class="card stack"><div class="quiet">Gas today</div><div class="wait">Needs a few more days of gas readings</div></div>`) : ""}
+      : `<div class="card stack"><div class="quiet">Gas today</div><div class="wait">${GAS_MISSING[data.gas.missing] ?? GAS_MISSING.days}</div></div>`) : ""}
     ${compare("Boiler on today", data.on.so_far, data.on.today, data.on.yesterday, hoursMinutes)}
     ${weekView(data, ui.day)}
   </div>`;

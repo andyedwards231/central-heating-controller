@@ -158,6 +158,7 @@ def dashboard(coordinator: ControllerCoordinator) -> dict[str, Any]:
         "gas": {
             "configured": has_gas,
             "known": cost(0) is not None,
+            "missing": coordinator.gas_missing() if has_gas else None,
             "so_far": cost(record.demand_hours, record.rate),
             "today": cost(record.demand_hours + rest_demand, record.rate),
             "yesterday": days[-2]["cost"],

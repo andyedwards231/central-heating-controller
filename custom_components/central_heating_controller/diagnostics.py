@@ -14,6 +14,7 @@ from .const import (
     CONF_DESTINATION,
     CONF_ECO_TEMP,
     CONF_FALLBACK_MINUTES,
+    CONF_GAS_CONSUMPTION,
     CONF_HIGH_TEMP,
     CONF_HOME_ZONE,
     CONF_LOW_TEMP,
@@ -110,6 +111,12 @@ async def async_get_config_entry_diagnostics(
                 for check in (state.smart_readiness.get("checks", []) if state is not None else [])
             ],
         },
+        "gas": {
+            "missing": coordinator.gas_missing(),
+            **{key: coordinator.heating_cost_model.calibration().get(key) for key in (
+                "reason", "sample_count", "heating_samples", "nonheating_samples", "distinct_dates",
+                "method", "heat_kw", "baseline_kw", "latest_interval_end")},
+        } if config.get(CONF_GAS_CONSUMPTION) else None,
         "entity_availability": {
             CONF_CLIMATE: _available(hass.states.get(config[CONF_CLIMATE])),
             CONF_PERSONS: bool(people)

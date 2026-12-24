@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.1 — 2026-12-24
+
+- Fixed the gas cost staying on "Needs a few more days of gas readings". Readings
+  converted from cubic metres, which is what most UK meters count, were thrown
+  away as estimates.
+- Gas cost is now learnt from the readings Home Assistant already has, instead of
+  only from new ones.
+- When the cost still isn't known, the screen says what is missing.
+
 ## 2.2.0 — 2026-12-23
 
 A **Rooms** page on the Heating screen, with the temperature and humidity around

@@ -136,6 +136,12 @@ with heating demand and charges only the part that follows the heating. It is an
 estimate: hot water used while the heating is on can blur it.
 
 It needs 30 complete half hours over three days, with some heating and some not.
+Those are taken from the last 10 days of Home Assistant's history, so the cost is
+usually known soon after setting it up. If not, the Heating screen says why.
+
+With the Octopus Energy integration, choose **Current Accumulative Consumption
+Gas** for today and **Previous Accumulative Consumption (kWh) Gas** for the day
+before.
 Costs never affect whether or when heating runs.
 
 ## Setting the thermostat by hand
